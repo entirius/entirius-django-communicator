@@ -69,8 +69,10 @@ class MailboxDetailView(_MailboxView):
     @extend_schema(
         tags=_TAGS,
         summary="Change a mailbox",
-        description="Only the fields sent change; an omitted or null password keeps the stored one. A new IMAP "
-        "host, user or folder restarts the poll cursor; a new SMTP password clears `needs_login`.",
+        description="Only the fields sent change; an omitted or null password keeps the stored one. A changed host, "
+        "port, user or security mode of a side with a stored password needs that side's password in the same "
+        "request (else 400 on the password field, nothing saved). A new IMAP host, user or folder restarts the poll "
+        "cursor; a new SMTP password clears `needs_login`.",
         request=MailboxUpdateRequest,
         responses={200: MailboxResponse, **ERROR_RESPONSES},
     )
@@ -78,6 +80,8 @@ class MailboxDetailView(_MailboxView):
         body = parse(MailboxUpdateRequest, request.data)
         try:
             mailbox = mailbox_service.update_mailbox(self.mailbox(channel_idx, pk), body.changes())
+        except mailbox_service.MailboxPasswordRequiredError as error:
+            raise ValidationError({field: [error.client_message] for field in error.fields}) from None
         except mailbox_service.MailboxError as error:
             raise ValidationError({"mailbox": [error.client_message]}) from None
         return Response(_body(mailbox))

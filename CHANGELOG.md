@@ -180,6 +180,11 @@ Release as 0.5.0 (new fields, new service, changed sequence behaviour).
 
 ### Changed
 
+- **Mailbox: changing the server address, port, user or security mode requires entering the password again.**
+  An update of `smtp_host`, `smtp_port`, `smtp_user` or `smtp_security` without `smtp_password` (and of `imap_host`,
+  `imap_port`, `imap_user` or `imap_use_ssl` without `imap_password`) is refused with a 400 on the password field
+  when that side has a stored password; nothing is saved. Same in the Django admin. Changes of other fields (name,
+  signature, flags, caps, folder) and of a side without a stored password work as before.
 - **Unsubscribe link text.** The default label is now "Nie chcę otrzymywać kolejnych wiadomości" (pl) / "I don't
   want to receive further messages" (every other language) instead of "Wypisz się z listy" / "Unsubscribe", and the
   HTML link is styled (grey, 11 px Arial when appended). Inside a footer the text part shows it as `label <url>`.

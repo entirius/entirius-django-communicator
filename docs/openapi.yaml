@@ -576,8 +576,10 @@ paths:
           description: No response body
     patch:
       operationId: api_communicator_v2_admin_mailboxes_partial_update
-      description: Only the fields sent change; an omitted or null password keeps the stored one. A new IMAP host, user or
-        folder restarts the poll cursor; a new SMTP password clears `needs_login`.
+      description: Only the fields sent change; an omitted or null password keeps the stored one. A changed host, port,
+        user or security mode of a side with a stored password needs that side's password in the same request (else 400
+        on the password field, nothing saved). A new IMAP host, user or folder restarts the poll cursor; a new SMTP password
+        clears `needs_login`.
       summary: Change a mailbox
       parameters:
       - in: path

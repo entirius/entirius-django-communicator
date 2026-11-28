@@ -62,6 +62,11 @@ COPIES_MAX = 10
 _CHECKED_FIELDS = frozenset({*COPY_FIELDS, "brand", "signature_html"})
 _RELATION_FIELDS = frozenset({"user_id", "is_default", *PASSWORD_FIELDS})
 IMAP_IDENTITY = ("imap_host", "imap_user", "folder")
+ENDPOINT_FIELDS = {
+    "smtp_password": ("smtp_host", "smtp_port", "smtp_security", "smtp_user"),
+    "imap_password": ("imap_host", "imap_port", "imap_use_ssl", "imap_user"),
+}
+REENTER_LOGIN_MESSAGE = "enter the password again when the server address, port, user or security mode changes"
 LOGIN_TIMEOUT_S = 30
 IMAP_ERROR = imaplib.IMAP4.error  # bound at import: a test may replace imaplib.IMAP4
 OK, NOT_CONFIGURED, NO_PASSWORD, AUTH_FAILED, UNREACHABLE, CERTIFICATE = (
@@ -80,6 +85,15 @@ class MailboxError(ClientError):
 
 class MailboxInUseError(MailboxError):
     """The mailbox is the channel default or threads send from it."""
+
+
+class MailboxPasswordRequiredError(MailboxError):
+    """A login moves to another server, port, user or security mode without its password; `fields` name the
+    password fields to send."""
+
+    def __init__(self, fields: list[str]) -> None:
+        super().__init__(REENTER_LOGIN_MESSAGE)
+        self.fields = fields
 
 
 class MailboxLoginError(Exception):
@@ -129,6 +143,8 @@ def _apply(mailbox: Mailbox, changes: dict[str, Any]) -> list[str]:
     invalid = set(changes) - EDITABLE_FIELDS - _CHECKED_FIELDS - _RELATION_FIELDS
     if invalid:
         raise ValueError(f"Fields not editable on a mailbox: {sorted(invalid)}")
+    if stale := stale_passwords(mailbox, changes):
+        raise MailboxPasswordRequiredError(stale)
     identity = [getattr(mailbox, name) for name in IMAP_IDENTITY]
     fields = sorted(EDITABLE_FIELDS & set(changes))
     for name in fields:
@@ -138,6 +154,18 @@ def _apply(mailbox: Mailbox, changes: dict[str, Any]) -> list[str]:
         mailbox.last_uid, mailbox.uidvalidity = 0, None  # another mailbox: the cursor starts over
         fields += ["last_uid", "uidvalidity"]
     return [*fields, *_check_warmup(mailbox)]
+
+
+def stale_passwords(mailbox: Mailbox, changes: dict[str, Any]) -> list[str]:
+    """The stored passwords `changes` would carry to another endpoint: a connection field of their side changes
+    value and no new password for that side comes with it. A side without a stored password has nothing to carry."""
+    return [
+        password
+        for password, endpoint in ENDPOINT_FIELDS.items()
+        if getattr(mailbox, password)
+        and not changes.get(password)
+        and any(name in changes and changes[name] != getattr(mailbox, name) for name in endpoint)
+    ]
 
 
 def _set_checked(mailbox: Mailbox, changes: dict[str, Any]) -> list[str]:

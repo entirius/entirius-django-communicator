@@ -117,7 +117,9 @@ A mailbox that cannot send holds its own mail only; the other mailboxes of the c
 draft whose mailbox cannot send is refused (preflight). Passwords are encrypted (`EncryptedTextField`) and never
 returned, logged or notified. A stored password the current `SECRET_KEY` cannot decrypt reads as empty: every write
 names its columns and writes a password column only when a new password is sent, so an unrelated save never wipes
-the stored ciphertext; the mailbox shows `needs_login` until a password is set again.
+the stored ciphertext; the mailbox shows `needs_login` until a password is set again. A stored password is bound
+to the login it was entered for: a change of host, port, user or security mode of that side needs its password in
+the same write (`mailbox_service.stale_passwords`), so a password never goes to a server it was not typed for.
 
 **Health.** `HealthPolicy` (one per channel, off by default; window 168 h, sample 50, hard bounces 2 %, opt-outs
 3 %, complaints 0.1 % of sent) is judged by `health_service.evaluate` at the start of every send run of a live
