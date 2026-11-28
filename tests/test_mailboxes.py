@@ -205,6 +205,122 @@ def test_states(channel):
     assert mailbox_service.state(paused) == MailboxState.PAUSED
 
 
+# --- a stored password stays with the endpoint it was entered for ---
+
+
+def receiving_mailbox(channel) -> Mailbox:
+    return make_mailbox(channel, imap_host="imap.mail.example.test", imap_password=MAILBOX_SECRET)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"smtp_host": "smtp.other.test"},
+        {"smtp_port": 2525},
+        {"smtp_user": "someone-else"},
+        {"smtp_security": "ssl"},
+        {"smtp_host": "smtp.other.test", "smtp_password": None},
+    ],
+)
+def test_smtp_connection_change_without_password_refused_and_nothing_saved(channel, changes):
+    mailbox = make_mailbox(channel)
+
+    with pytest.raises(mailbox_service.MailboxPasswordRequiredError) as refused:
+        mailbox_service.update_mailbox(Mailbox.objects.get(pk=mailbox.pk), {**changes, "display_name": "Anna"})
+
+    assert refused.value.fields == ["smtp_password"]
+    stored = Mailbox.objects.get(pk=mailbox.pk)
+    assert (stored.smtp_host, stored.smtp_port, stored.smtp_user, stored.smtp_security, stored.display_name) == (
+        "smtp.mail.example.test", 587, "", "starttls", "",
+    )  # fmt: skip
+    assert stored.smtp_password == MAILBOX_SECRET
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"imap_host": "imap.other.test"}, {"imap_port": 143}, {"imap_user": "someone-else"}, {"imap_use_ssl": False}],
+)
+def test_imap_connection_change_without_password_refused_and_nothing_saved(channel, changes):
+    mailbox = receiving_mailbox(channel)
+
+    with pytest.raises(mailbox_service.MailboxPasswordRequiredError) as refused:
+        mailbox_service.update_mailbox(Mailbox.objects.get(pk=mailbox.pk), changes)
+
+    assert refused.value.fields == ["imap_password"]
+    stored = Mailbox.objects.get(pk=mailbox.pk)
+    assert (stored.imap_host, stored.imap_port, stored.imap_user, stored.imap_use_ssl) == (
+        "imap.mail.example.test", 993, "", True,
+    )  # fmt: skip
+    assert stored.imap_password == MAILBOX_SECRET
+
+
+def test_connection_change_with_its_password_saved(channel):
+    mailbox = receiving_mailbox(channel)
+    changes = {"smtp_host": "smtp.other.test", "smtp_password": "new-smtp-1"}
+    changes |= {"imap_host": "imap.other.test", "imap_port": 143, "imap_password": "new-imap-1"}
+
+    mailbox_service.update_mailbox(Mailbox.objects.get(pk=mailbox.pk), changes)
+
+    stored = Mailbox.objects.get(pk=mailbox.pk)
+    assert (stored.smtp_host, stored.smtp_password) == ("smtp.other.test", "new-smtp-1")
+    assert (stored.imap_host, stored.imap_port, stored.imap_password) == ("imap.other.test", 143, "new-imap-1")
+
+
+def test_password_of_one_side_does_not_cover_the_other(channel):
+    mailbox = receiving_mailbox(channel)
+    changes = {"smtp_password": "new-smtp-1", "imap_host": "imap.other.test"}
+
+    with pytest.raises(mailbox_service.MailboxPasswordRequiredError) as refused:
+        mailbox_service.update_mailbox(Mailbox.objects.get(pk=mailbox.pk), changes)
+
+    assert refused.value.fields == ["imap_password"]
+    assert Mailbox.objects.get(pk=mailbox.pk).smtp_password == MAILBOX_SECRET
+
+
+def test_non_connection_change_or_same_values_without_password_saved(channel):
+    mailbox = receiving_mailbox(channel)
+    same = {"smtp_host": "smtp.mail.example.test", "smtp_port": 587, "imap_host": "imap.mail.example.test"}
+    other = {"display_name": "Anna", "signature_html": "<p>Anna</p>", "send_enabled": False, "folder": "Replies"}
+
+    mailbox_service.update_mailbox(Mailbox.objects.get(pk=mailbox.pk), {**same, **other})
+
+    stored = Mailbox.objects.get(pk=mailbox.pk)
+    assert (stored.display_name, stored.send_enabled, stored.folder) == ("Anna", False, "Replies")
+    assert stored.smtp_password == stored.imap_password == MAILBOX_SECRET
+
+
+def test_side_without_stored_password_changes_freely(channel):
+    mailbox = make_mailbox(channel)  # no IMAP password yet
+
+    mailbox_service.update_mailbox(Mailbox.objects.get(pk=mailbox.pk), {"imap_host": "imap.mail.example.test"})
+
+    assert Mailbox.objects.get(pk=mailbox.pk).imap_host == "imap.mail.example.test"
+
+
+def test_api_refuses_host_change_without_password_on_the_password_field(channel, admin_api):
+    mailbox = make_mailbox(channel)
+    url = api_url(f"mailboxes/{mailbox.pk}/")
+
+    response = admin_api.patch(url, {"smtp_host": "smtp.other.test"}, format="json")
+
+    assert response.status_code == 400
+    details = {detail["field"]: detail["description"] for detail in response.json()["details"]}
+    assert details == {"smtp_password": mailbox_service.REENTER_LOGIN_MESSAGE}
+    mailbox.refresh_from_db()
+    assert (mailbox.smtp_host, mailbox.smtp_password) == ("smtp.mail.example.test", MAILBOX_SECRET)
+
+
+def test_api_saves_host_change_with_password(channel, admin_api):
+    mailbox = make_mailbox(channel)
+    body = {"smtp_host": "smtp.other.test", "smtp_password": "new-one-1"}
+
+    response = admin_api.patch(api_url(f"mailboxes/{mailbox.pk}/"), body, format="json")
+
+    assert response.status_code == 200 and response.json()["smtp_host"] == "smtp.other.test"
+    mailbox.refresh_from_db()
+    assert mailbox.smtp_password == "new-one-1"
+
+
 # --- login test ---
 
 
@@ -406,3 +522,14 @@ def test_admin_shows_service_refusals_as_form_errors(channel, root_client):
 def test_non_ascii_password_refused_by_the_api(channel, admin_api):
     body = {"address": "anna@mail.example.test", "smtp_password": NON_ASCII}
     assert admin_api.post(api_url("mailboxes/"), body, format="json").status_code == 400
+
+
+def test_admin_refuses_host_change_without_password(channel, root_client):
+    mailbox = make_mailbox(channel)
+    url = f"/admin/django_communicator/mailbox/{mailbox.pk}/change/"
+
+    response = root_client.post(url, _admin_form(mailbox, smtp_host="smtp.other.test"))
+
+    assert response.status_code == 200 and "password again" in response.content.decode()
+    mailbox.refresh_from_db()
+    assert (mailbox.smtp_host, mailbox.smtp_password) == ("smtp.mail.example.test", MAILBOX_SECRET)

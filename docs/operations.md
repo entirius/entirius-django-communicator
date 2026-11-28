@@ -166,7 +166,10 @@ unless a new password is sent), so restoring the old key brings it back. Otherwi
 A disabled mailbox holds the mail of its threads for good (a thread never changes its mailbox, and new drafts on
 those threads cannot be approved): reject or wait them out, or enable it again. New threads no longer pick it.
 
-**Passwords** are ASCII only (SMTP and IMAP logins send ASCII); another character answers 400.
+**Passwords** are ASCII only (SMTP and IMAP logins send ASCII); another character answers 400. A stored password
+stays with the server it was entered for: changing the server address, port, user or security mode of the SMTP or
+the IMAP login requires entering that login's password again in the same `PATCH` (else 400 on `smtp_password` /
+`imap_password`, nothing saved). Name, signature, flags, caps and the folder change without it.
 
 **Receiving.** The poll never deletes or flags mail; it moves a UID cursor per mailbox. A changed host, user, folder
 or UIDVALIDITY resets the cursor to 0, and per-channel dedup by Message-ID skips already known mail, also a reply
