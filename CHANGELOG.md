@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The OpenAPI examples of channel identifiers read `example-store`, a neutral name.
+
 ## 0.5.0 — 2026-11-29
 
 Release as 0.5.0 (new fields, new service, changed sequence behaviour).
