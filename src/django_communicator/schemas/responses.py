@@ -301,7 +301,7 @@ class TextListResponse(BaseModel):
 class ChannelConfigResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    idx: str = Field(description="Channel idx.", examples=["default-europe"])
+    idx: str = Field(description="Channel idx.", examples=["example-store"])
     label: str = Field(description="Label.", examples=["Default Europe"])
     mode: str = Field(description="dry_run, sandbox or live.", examples=["sandbox"])
     sandbox_mailbox: str = Field(description="Sandbox recipient.", examples=["sandbox@mail.test"])
@@ -735,7 +735,7 @@ class PollNowResponse(BaseModel):
 
 class ApprovalRowResponse(BaseModel):
     id: int = Field(description="Message id.", examples=[12])
-    channel: str = Field(description="Channel idx.", examples=["default-europe"])
+    channel: str = Field(description="Channel idx.", examples=["example-store"])
     thread_id: int = Field(description="Thread id.", examples=[3])
     subject_ref: str = Field(description="Caller's reference of the thread.", examples=["leads.Company:42"])
     subject_label: str = Field(
@@ -775,7 +775,7 @@ class ApprovalMailboxResponse(BaseModel):
 
 class ApprovalCountsResponse(BaseModel):
     total: int = Field(description="Drafts matching the filters.", examples=[3])
-    by_channel: dict[str, int] = Field(description="Matching drafts per channel idx.", examples=[{"default-europe": 3}])
+    by_channel: dict[str, int] = Field(description="Matching drafts per channel idx.", examples=[{"example-store": 3}])
     by_mailbox: dict[str, int] = Field(
         description='Matching drafts per mailbox id; "none" = the channel SMTP entry.', examples=[{"2": 1, "none": 2}]
     )
