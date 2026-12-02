@@ -47,16 +47,6 @@ class UnsubscribeMail(EmailMultiAlternatives):
     """Writes `List-Unsubscribe` unfolded; every other header keeps the default policy. A `compat32` message (Django
     before 6.0) never encodes the URL, so it is left as it is."""
 
-    copies_only = False
-
-    def recipients(self) -> list[str]:
-        """The envelope: the real recipient alone, so a refusal of it is never hidden by an accepted CC; with
-        `copies_only` the CC and BCC addresses, sent in a transaction of their own after the delivery."""
-        return self.copy_recipients() if self.copies_only else list(self.to)
-
-    def copy_recipients(self) -> list[str]:
-        return [*self.cc, *self.bcc]
-
     def message(self, *args, **kwargs):
         message = super().message(*args, **kwargs)
         value = message["List-Unsubscribe"]

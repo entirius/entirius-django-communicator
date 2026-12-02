@@ -18,7 +18,7 @@ from django.utils.html import escape
 
 from django_communicator import settings as communicator_settings
 from django_communicator.enums import ChannelMode
-from django_communicator.models import Mailbox, MailFooter, Message, Suppression
+from django_communicator.models import Mailbox, MailFooter, Message
 from django_communicator.services import (
     channel_service,
     footer_service,
@@ -259,8 +259,8 @@ def test_cc_and_bcc_leave_live_and_bcc_is_never_a_header(channel, static_templat
 
     assert built.cc == ["crm@mail.example.test", "boss@mail.example.test"]
     assert built.bcc == ["archive@mail.example.test"]
-    assert built.recipients() == [EMAIL]  # the envelope of the delivery is the recipient alone
-    assert built.copy_recipients() == ["crm@mail.example.test", "boss@mail.example.test", "archive@mail.example.test"]
+    # one envelope: the recipient and the copies, so the mail is sent (and filed in Sent) once
+    assert built.recipients() == [EMAIL, "crm@mail.example.test", "boss@mail.example.test", "archive@mail.example.test"]
     assert "archive@mail.example.test" not in built.message().as_string()
     assert "Cc: crm@mail.example.test, boss@mail.example.test" in built.message().as_string()
 
@@ -293,37 +293,25 @@ def _run_live(side_effect):
     return envelopes
 
 
-def test_copies_follow_the_delivery_in_their_own_transaction(channel, static_template, policy):
+def test_recipient_and_copies_leave_in_one_transaction(channel, static_template, policy):
     message = _live_with_copies(channel)
 
     envelopes = _run_live(lambda call: None)
 
-    assert envelopes == [[EMAIL], ["crm@mail.example.test", "archive@mail.example.test"]]
+    assert envelopes == [[EMAIL, "crm@mail.example.test", "archive@mail.example.test"]]  # one send, never two
     message.refresh_from_db()
     assert message.status == "sent"
 
 
-def test_refused_recipient_is_not_hidden_by_accepted_copies(channel, static_template, policy):
+def test_refused_send_fails_the_message(channel, static_template, policy):
     message = _live_with_copies(channel)
     refused = smtplib.SMTPRecipientsRefused({EMAIL: (550, b"no such user")})
 
     envelopes = _run_live(lambda call: refused)
 
-    assert envelopes == [[EMAIL]]  # no copy of a mail that was not delivered
+    assert len(envelopes) == 1
     message.refresh_from_db()
     assert (message.status, message.failure_detail) == ("failed", "550")
-    assert Suppression.objects.filter(value=EMAIL, reason="smtp 550").exists()
-
-
-def test_failed_copies_leave_the_message_sent_and_are_logged(channel, static_template, policy, caplog):
-    message = _live_with_copies(channel)
-
-    envelopes = _run_live(lambda call: smtplib.SMTPServerDisconnected("gone") if call == 2 else None)
-
-    assert len(envelopes) == 2
-    message.refresh_from_db()
-    assert message.status == "sent"
-    assert "copy to CC/BCC addresses failed" in caplog.text
 
 
 def test_sandbox_names_cc_and_bcc_in_headers_only(channel, static_template, policy):

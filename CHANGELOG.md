@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A mail with mailbox CC/BCC left twice.** The copies went in a second SMTP transaction after the delivery, with
+  the same `To` and `Cc` headers, so Gmail filed (and showed) every mail twice in Sent. The recipient and the copies
+  now leave in one ordinary send; bounces come back as DSN mail and are handled by the inbound reader as before.
+
 ## 0.5.1 — 2026-11-29
 
 ### Changed

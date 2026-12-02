@@ -140,7 +140,7 @@ def _finish(message: Message, outcome: str, fields: dict) -> str:
 
 def _send(message: Message, mail: mail_builder.UnsubscribeMail, now: datetime, *, previous: str) -> str:
     try:
-        mail.send()
+        mail.send()  # one SMTP transaction: the recipient, the mailbox's CC and BCC
     except smtplib.SMTPAuthenticationError as error:
         if message.thread.mailbox_id is None:
             return _smtp_error(message, error, now)
@@ -156,20 +156,7 @@ def _send(message: Message, mail: mail_builder.UnsubscribeMail, now: datetime, *
     }
     _finish(message, MessageStatus.SENT, fields)
     transaction.on_commit(lambda: message_sent.send(sender=Message, message=message))
-    _send_copies(message, mail)
     return MessageStatus.SENT
-
-
-def _send_copies(message: Message, mail: mail_builder.UnsubscribeMail) -> None:
-    """The same mail to the mailbox's CC and BCC addresses, after the recipient's delivery succeeded and in its own
-    SMTP transaction. A failure is logged and changes nothing: the message stays `sent`."""
-    if not mail.copy_recipients():
-        return
-    mail.copies_only = True
-    try:
-        mail.send()
-    except Exception:
-        logger.warning("communicator message %s: copy to CC/BCC addresses failed", message.pk, exc_info=True)
 
 
 def _login_refused(message: Message, previous: str, now: datetime) -> str:
