@@ -110,6 +110,14 @@
   closed periods of the policy).
 - `docs/openapi.yaml` regenerated (also picks up the `example-store` examples of 0.5.1).
 
+### Fixed
+
+- **A mail with mailbox CC/BCC left twice.** The copies went in a second SMTP transaction after the delivery, with
+  the same `To` and `Cc` headers, so Gmail filed (and showed) every mail twice in Sent. The recipient and the copies
+  now leave in one SMTP transaction. A refusal of the recipient at RCPT while a copy is accepted still fails the
+  message (`failed`, suppression on a hard code): the send reads the refused addresses that the SMTP backend would
+  otherwise drop. A refused copy is logged and changes nothing.
+
 ## 0.5.1 — 2026-11-29
 
 ### Changed
