@@ -4,7 +4,7 @@
 import logging
 import random
 import smtplib
-from datetime import timedelta
+from datetime import date, datetime, timedelta
 from unittest import mock
 
 import pytest
@@ -13,6 +13,8 @@ from django.db import connection
 
 from django_communicator.enums import SequenceStopReason, ThreadStatus
 from django_communicator.models import (
+    Channel,
+    ClosedPeriod,
     Message,
     MessageTemplate,
     Sequence,
@@ -29,8 +31,8 @@ from django_communicator.services import (
     send_service,
     sequence_service,
 )
-from django_communicator.signals import sequence_finished
-from tests.conftest import MONDAY_10, api_url, approved_message
+from django_communicator.signals import follow_up_requested, sequence_finished
+from tests.conftest import MONDAY_10, WARSAW, api_url, approved_message
 
 THURSDAY_10 = MONDAY_10 + timedelta(days=3)
 
@@ -89,7 +91,7 @@ def test_C28_follow_up_references_chain_and_counter(policy, sandbox, body_templa
     assert follow_up.extra_headers["References"] == first.extra_headers["Message-ID"]
     assert follow_up.extra_headers["In-Reply-To"] == first.extra_headers["Message-ID"]
     assert counter_service.sent_on(policy.channel, thursday.date()) == 1
-    assert (state.step, state.next_due_at) == (1, thursday + timedelta(days=5))
+    assert (state.step, state.next_due_at) == (1, thursday + timedelta(days=7))  # 5 open days: Fri, Mon-Thu
 
 
 def test_last_step_delivered_finishes_sequence(
@@ -139,7 +141,7 @@ def test_C28_rejected_follow_up_rearms(policy, sandbox, body_template, sequence,
 
     state.refresh_from_db()
     assert waiting == ("review_required", None)
-    assert (state.step, state.stopped_at, state.next_due_at) == (1, None, MONDAY_10 + timedelta(days=5))
+    assert (state.step, state.stopped_at, state.next_due_at) == (1, None, MONDAY_10 + timedelta(days=7))
 
 
 def test_C28_edited_follow_up_keeps_step_and_rearms_on_reject(policy, sandbox, body_template, sequence, admin_api):
@@ -152,7 +154,7 @@ def test_C28_edited_follow_up_keeps_step_and_rearms_on_reject(policy, sandbox, b
 
     state.refresh_from_db()
     assert (edited.parent_id, edited.sequence_step) == (follow_up.pk, 1)
-    assert (state.step, state.stopped_at, state.next_due_at) == (1, None, MONDAY_10 + timedelta(days=5))
+    assert (state.step, state.stopped_at, state.next_due_at) == (1, None, MONDAY_10 + timedelta(days=7))
 
 
 def test_follow_up_not_sent_after_reply_or_pause(policy, sandbox, body_template, sequence):
@@ -265,7 +267,7 @@ def test_autostart_follow_up_delivery_does_not_restart_the_sequence(policy, sand
     send_service.run_send_due()
 
     state = ThreadSequenceState.objects.get(thread=thread)
-    assert state.step == 1 and state.next_due_at == THURSDAY_10 + timedelta(days=5)
+    assert state.step == 1 and state.next_due_at == THURSDAY_10 + timedelta(days=7)
 
 
 @pytest.mark.parametrize("reason", [SequenceStopReason.PAUSED, SequenceStopReason.FINISHED])
@@ -301,3 +303,159 @@ def test_autostart_api_patch_rejects_unknown_fields(channel, admin_api, sequence
     response = admin_api.patch(api_url(f"sequences/{sequence.pk}/"), {"key": "x"}, format="json")
 
     assert response.status_code == 400
+
+
+# follow_up_requested: the owner of the subject may veto a follow-up before it is created.
+
+
+def test_follow_up_requested_veto_stops_the_sequence_as_blocked(policy, sandbox, body_template, sequence):
+    state = _sent_cold(sequence)
+    clock_service.set_override(policy.channel, THURSDAY_10)
+    asked = []
+
+    def veto(sender, thread, step, **kwargs):
+        asked.append((thread.pk, step.number))
+        return "contact mode is not ai"
+
+    follow_up_requested.connect(veto, weak=False, dispatch_uid="veto")
+    try:
+        created = sequence_service.run_follow_ups(random.Random(0))
+    finally:
+        follow_up_requested.disconnect(dispatch_uid="veto")
+
+    state.refresh_from_db()
+    assert (created, asked) == (0, [(state.thread_id, 1)])
+    assert (state.stop_reason, state.step, state.next_due_at) == (SequenceStopReason.BLOCKED, 0, None)
+    assert state.stopped_at is not None
+    assert not state.thread.messages.filter(sequence_step__isnull=False).exists()
+    assert sequence_service.run_follow_ups(random.Random(0)) == 0
+
+
+@pytest.mark.parametrize("answer", [None, ""])
+def test_follow_up_requested_empty_answer_allows_the_follow_up(policy, sandbox, body_template, sequence, answer):
+    state = _sent_cold(sequence)
+    clock_service.set_override(policy.channel, THURSDAY_10)
+    follow_up_requested.connect(lambda sender, **kwargs: answer, weak=False, dispatch_uid="allow")
+    try:
+        created = sequence_service.run_follow_ups(random.Random(0))
+    finally:
+        follow_up_requested.disconnect(dispatch_uid="allow")
+
+    state.refresh_from_db()
+    assert (created, state.step, state.stopped_at) == (1, 1, None)
+
+
+def _two_due_states(policy, sequence) -> tuple[ThreadSequenceState, ThreadSequenceState]:
+    first = _sent_cold(sequence)
+    second = _sent_cold(sequence, email="ola@example-shop-2.test", subject_ref="send:2")
+    clock_service.set_override(policy.channel, THURSDAY_10)
+    return first, second
+
+
+@pytest.mark.parametrize("failure", ["raise", "db_error"])
+def test_a_failing_receiver_only_postpones_its_thread(policy, sandbox, body_template, sequence, failure, caplog):
+    first, second = _two_due_states(policy, sequence)
+
+    def broken(sender, thread, step, **kwargs):
+        if thread.pk != first.thread_id:
+            return None
+        if failure == "db_error":
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT * FROM no_such_table")
+        raise RuntimeError("owner down")
+
+    follow_up_requested.connect(broken, weak=False, dispatch_uid="broken")
+    try:
+        created = sequence_service.run_follow_ups(random.Random(0))
+    finally:
+        follow_up_requested.disconnect(dispatch_uid="broken")
+
+    first_due = first.next_due_at
+    first.refresh_from_db()
+    second.refresh_from_db()
+    assert created == 1 and second.step == 1
+    assert (first.step, first.stopped_at, first.stop_reason, first.next_due_at) == (0, None, "", first_due)
+    assert "follow_up_requested receiver failed" in caplog.text
+    assert sequence_service.run_follow_ups(random.Random(0)) == 1  # the next tick asks again and creates it
+
+
+def test_a_non_string_answer_never_vetoes(policy, sandbox, body_template, sequence):
+    state = _sent_cold(sequence)
+    clock_service.set_override(policy.channel, THURSDAY_10)
+    follow_up_requested.connect(lambda sender, **kwargs: True, weak=False, dispatch_uid="truthy")
+    try:
+        created = sequence_service.run_follow_ups(random.Random(0))
+    finally:
+        follow_up_requested.disconnect(dispatch_uid="truthy")
+
+    state.refresh_from_db()
+    assert (created, state.step, state.stop_reason) == (1, 1, "")
+
+
+def test_an_unexpected_error_in_one_thread_never_stops_the_run(policy, sandbox, body_template, sequence, caplog):
+    first, second = _two_due_states(policy, sequence)
+    pick = sequence_service.pick_text
+
+    def picky(state, rng):
+        if state.thread_id == first.thread_id:
+            raise RuntimeError("boom")
+        return pick(state, rng)
+
+    with mock.patch.object(sequence_service, "pick_text", side_effect=picky):
+        created = sequence_service.run_follow_ups(random.Random(0))
+
+    first.refresh_from_db()
+    assert (created, first.step) == (1, 0)
+    assert "retried next tick" in caplog.text
+
+
+def test_an_invalid_channel_locale_arms_in_calendar_days(policy, sandbox, body_template, sequence, caplog):
+    state = _sent_cold(sequence)
+    Channel.objects.filter(pk=policy.channel.pk).update(country="XX")
+    thread = Thread.objects.select_related("channel").get(pk=state.thread_id)
+    base = datetime(2026, 9, 18, 10, 0, tzinfo=WARSAW)  # a Friday
+
+    due = sequence_service.due_after(thread.channel, base, 3)
+    restarted = sequence_service.start_sequence(thread, sequence)
+
+    assert due == base + timedelta(days=3)
+    assert restarted.next_due_at is not None and "calendar days" in caplog.text
+
+
+# Closed days (S6) and open-day delays (Q4).
+
+
+def test_a_friday_mail_with_a_3_day_follow_up_is_due_on_wednesday(policy, sandbox, body_template, sequence):
+    clock_service.set_override(policy.channel, MONDAY_10 + timedelta(days=4))
+
+    state = _sent_cold(sequence)
+
+    assert state.next_due_at == datetime(2026, 9, 23, 10, 0, tzinfo=WARSAW)
+
+
+def test_the_due_date_skips_a_closed_period(policy, sandbox, body_template, sequence):
+    ClosedPeriod.objects.create(policy=policy, start_date=date(2026, 9, 15), end_date=date(2026, 9, 16), label="Off")
+
+    state = _sent_cold(sequence)
+
+    assert state.next_due_at == datetime(2026, 9, 21, 10, 0, tzinfo=WARSAW)  # Thu 17, Fri 18, Mon 21
+
+
+def test_no_follow_up_in_a_closed_period_then_on_the_first_open_day(policy, sandbox, body_template, sequence):
+    state = _sent_cold(sequence)  # due Thursday 17 10:00
+    ClosedPeriod.objects.create(policy=policy, start_date=date(2026, 9, 17), end_date=date(2026, 9, 21), label="Off")
+    created = []
+    for day in (17, 18, 19, 21, 22):
+        clock_service.set_override(policy.channel, datetime(2026, 9, day, 10, 0, tzinfo=WARSAW))
+        created.append(sequence_service.run_follow_ups(random.Random(0)))
+
+    state.refresh_from_db()
+    assert created == [0, 0, 0, 0, 1]
+    assert state.step == 1
+
+
+def test_no_follow_up_on_a_weekend_with_business_days_only(policy, sandbox, body_template, sequence):
+    _sent_cold(sequence)
+    clock_service.set_override(policy.channel, datetime(2026, 9, 19, 10, 0, tzinfo=WARSAW))
+
+    assert sequence_service.run_follow_ups(random.Random(0)) == 0

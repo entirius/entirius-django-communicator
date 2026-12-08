@@ -138,10 +138,11 @@ def test_paging_runs_over_conversations(admin_api, channel, company):
 def test_the_conversation_page_costs_a_fixed_number_of_queries(
     admin_api, channel, company, django_assert_max_num_queries
 ):
-    """Measured: 13 for 6 conversations of 7 threads — one query per row would make it 19 or more."""
+    """Measured: 14 for 6 conversations of 7 threads (one of them the closed periods of the policy) — one query per
+    row would make it 20 or more."""
     for index in range(5):
         message(thread(channel, f"bdd:{index}@shop.test", email=f"{index}@shop.test"), MessageStatus.SENT)
-    with django_assert_max_num_queries(13):
+    with django_assert_max_num_queries(14):
         assert len(listed(admin_api)["results"]) == 6
 
 

@@ -2,9 +2,11 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Sales-admin notifications: channel alerts at most once per channel, kind and channel day; thread events."""
+"""Notifications: sales-admin channel alerts at most once per channel, kind and channel day; thread events; personal
+notifications of one staff user (an escalated draft)."""
 
 import logging
+from dataclasses import dataclass
 from datetime import date
 
 from django.apps import apps
@@ -15,6 +17,16 @@ from django_communicator.models import Channel
 logger = logging.getLogger(__name__)
 
 ONCE_TIMEOUT_S = 48 * 3600
+
+
+@dataclass(frozen=True)
+class PersonalAlert:
+    role: str
+    user_id: int
+    severity: str
+    subject_ref: str
+    title: str
+    body: str = ""
 
 
 def notify_once(channel: Channel, *, kind: str, severity: str, title: str, day: date) -> bool:
@@ -55,3 +67,33 @@ def send(channel_idx: str, *, subject_ref: str, severity: str, title: str) -> No
             title,
             exc_info=True,
         )
+
+
+def notify_person(channel: Channel, person: PersonalAlert) -> bool:
+    """A personal notification of one user (`recipient_user_id`), in the bell of the channel's notifications channel.
+    Soft dependency: without django_notifications nothing happens (False). An undeliverable one is an ERROR, never
+    raised (False)."""
+    if not apps.is_installed("django_notifications"):
+        return False
+    from django_notifications.services.notify_service import notify
+
+    try:
+        notify(
+            channel_idx=channel.idx,
+            recipient_role=person.role,
+            recipient_user_id=person.user_id,
+            severity=person.severity,
+            subject_ref=person.subject_ref,
+            title=person.title,
+            body=person.body,
+        )
+    except Exception:  # noqa: BLE001 — a notification failure must not undo the action that raised it
+        logger.error(
+            "communicator personal alert lost: notifications channel %s (missing or failing), user %s [%s]",
+            channel.idx,
+            person.user_id,
+            person.subject_ref,
+            exc_info=True,
+        )
+        return False
+    return True

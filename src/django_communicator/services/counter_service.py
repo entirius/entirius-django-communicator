@@ -46,7 +46,8 @@ def sent_on(channel: Channel, day: date) -> int:
     return int(_client().get(_key(channel, day)) or 0)
 
 
-def reserve(channel: Channel, day: date, cap: int) -> bool:
+def reserve(channel: Channel, day: date, cap: int | None) -> bool:
+    """None = counted without a cap (a forced message)."""
     return _reserve(_key(channel, day), cap)
 
 

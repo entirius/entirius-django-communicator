@@ -251,6 +251,12 @@ def pause_manually(mailbox: Mailbox, now: datetime, *, reason: str, user) -> Mai
     return mailbox
 
 
+def pause_for_send_limit(mailbox: Mailbox, now: datetime, *, reason: str) -> bool:
+    """The provider refused the mailbox's mail over its daily sending limit: pause it (logged, alert); False when it
+    was already paused. A person resumes it once the provider's day has turned."""
+    return _pause(mailbox, now, trigger=HealthTrigger.SEND_LIMIT, reason=reason, raw=counts_of(mailbox, now))
+
+
 def resume(mailbox: Mailbox, now: datetime, *, reason: str, user) -> Mailbox:
     """The only way back; the auto-pause then counts events after `now`. Raises `MailboxStateError` when the mailbox
     is not paused."""

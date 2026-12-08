@@ -58,6 +58,7 @@ def communicate(
     mailbox_user_id: int | None = None,
     subject_label: str = "",
     mailbox_brand: str = "",
+    automated: bool = False,
 ) -> Message:
     """Address status and suppression (`can_mail`) → template → legal footer → render → static body or AI draft. Raises `Channel.DoesNotExist`.
 
@@ -67,11 +68,14 @@ def communicate(
     the oldest), else the user's oldest, else the channel's default, else
     none (the channel SMTP entry); a thread keeps the mailbox of its first message.
     A non-empty `subject_label` (what the thread is about, e.g. a company name) is stored on the thread.
+    `automated` marks a draft written by automation (a rule, a rotation), not asked for by a person: the daily draft
+    quota counts only those (`draft_quota_service`).
     Raises `ToolboxDisabledError` for an AI template while the toolbox is switched off — nothing is written."""
     channel = channel_service.get_channel(channel_idx)
     if thread is not None:
         check_thread(thread, channel, recipient, subject_ref)
     base = {"render_context": context, "legal_footer": recipient.legal_footer, "requires_review": requires_review}
+    base["automated"] = automated
     base.update(mailbox_user_id=mailbox_user_id, mailbox_brand=mailbox_brand, subject_label=subject_label)
     if refusal := mail_refusal(channel, recipient.email):
         fields = {**base, "failure_detail": refusal}

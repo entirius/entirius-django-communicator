@@ -136,11 +136,27 @@ class PauseAction(models.TextChoices):
     RESUME = "resume", "Resume"
 
 
+class RejectReason(models.TextChoices):
+    """Why a reviewer rejected a draft (F18): the pick list of skip, skip company and bulk reject; `other` needs a
+    note."""
+
+    OFF_TONE = "off_tone", "Wrong tone"
+    WRONG_FACTS = "wrong_facts", "Wrong facts"
+    WRONG_PERSON = "wrong_person", "Wrong person"
+    NOT_A_FIT = "not_a_fit", "Not a fit"
+    DUPLICATE = "duplicate", "Duplicate"
+    OTHER = "other", "Other"
+
+
+REJECT_REASON_NEEDS_NOTE = frozenset({RejectReason.OTHER.value})
+
+
 class HealthTrigger(models.TextChoices):
     BOUNCE = "bounce", "Hard bounces"
     OPTOUT = "optout", "Opt-outs"
     COMPLAINT = "complaint", "Spam complaints"
     MANUAL = "manual", "Manual"
+    SEND_LIMIT = "send_limit", "Provider's daily sending limit"
 
 
 class ReplyMatch(models.TextChoices):
@@ -160,6 +176,7 @@ class SequenceStopReason(models.TextChoices):
     FAILED = "failed", "Failed"
     SUPPRESSED = "suppressed", "Suppressed"
     COMPLAINT = "complaint", "Spam complaint"
+    BLOCKED = "blocked", "Blocked by the subject's owner"
 
 
 class ReplyIntent(models.TextChoices):

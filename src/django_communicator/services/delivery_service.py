@@ -20,7 +20,7 @@ with the other messages. So does a channel without an SMTP entry.
 
 import logging
 import smtplib
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 
 from django.db import transaction
 from django.utils import timezone
@@ -32,6 +32,7 @@ from django_communicator.services import (
     address_service,
     alert_service,
     channel_service,
+    health_service,
     mail_builder,
     mailbox_service,
     message_service,
@@ -45,6 +46,9 @@ logger = logging.getLogger(__name__)
 
 DEFERRED = "deferred"
 HARD_BOUNCE_CODES = frozenset({550, 551, 553, 554})
+# The provider's daily sending limit of the sender (Gmail: "550 5.4.5 Daily user sending limit exceeded"): a 5xx that
+# is about the mailbox, never the recipient.
+SEND_LIMIT_MARKERS = ("5.4.5", "daily sending limit", "daily user sending limit")
 LIVE_REFUSED = "Live sending refused"
 
 
@@ -140,7 +144,7 @@ def _finish(message: Message, outcome: str, fields: dict) -> str:
 
 def _send(message: Message, mail: mail_builder.UnsubscribeMail, now: datetime, *, previous: str) -> str:
     try:
-        mail.send()
+        mail.send()  # one SMTP transaction: the recipient, the mailbox's CC and BCC
     except smtplib.SMTPAuthenticationError as error:
         if message.thread.mailbox_id is None:
             return _smtp_error(message, error, now)
@@ -156,20 +160,7 @@ def _send(message: Message, mail: mail_builder.UnsubscribeMail, now: datetime, *
     }
     _finish(message, MessageStatus.SENT, fields)
     transaction.on_commit(lambda: message_sent.send(sender=Message, message=message))
-    _send_copies(message, mail)
     return MessageStatus.SENT
-
-
-def _send_copies(message: Message, mail: mail_builder.UnsubscribeMail) -> None:
-    """The same mail to the mailbox's CC and BCC addresses, after the recipient's delivery succeeded and in its own
-    SMTP transaction. A failure is logged and changes nothing: the message stays `sent`."""
-    if not mail.copy_recipients():
-        return
-    mail.copies_only = True
-    try:
-        mail.send()
-    except Exception:
-        logger.warning("communicator message %s: copy to CC/BCC addresses failed", message.pk, exc_info=True)
 
 
 def _login_refused(message: Message, previous: str, now: datetime) -> str:
@@ -206,6 +197,8 @@ def smtp_code(error: Exception) -> int:
 
 
 def _smtp_error(message: Message, error: Exception, now: datetime) -> str:
+    if is_send_limit(error):
+        return _send_limit(message, now)
     code = smtp_code(error)
     attempts = message.send_attempts + 1
     logger.warning(
@@ -215,6 +208,31 @@ def _smtp_error(message: Message, error: Exception, now: datetime) -> str:
         _fail(message, error, attempts, now)
         return MessageStatus.FAILED
     message_service.transition(message, MessageStatus.SCHEDULED, fields={"send_attempts": attempts})
+    return DEFERRED
+
+
+def is_send_limit(error: Exception) -> bool:
+    """The SMTP reply names the sender's daily sending limit (enhanced status 5.4.5 or the provider's words)."""
+    replies = [getattr(error, "smtp_error", b"")]
+    if isinstance(error, smtplib.SMTPRecipientsRefused):
+        replies += [reply[1] for reply in error.recipients.values()]
+    text = " ".join(r.decode(errors="replace") if isinstance(r, bytes) else str(r) for r in replies).lower()
+    return any(marker in text for marker in SEND_LIMIT_MARKERS)
+
+
+def _send_limit(message: Message, now: datetime) -> str:
+    """Not a bounce: the message waits for the next channel day (no attempt counted, nobody suppressed); the mailbox
+    is paused, or without one the channel is alerted once a day."""
+    retry_at = datetime.combine(now.date() + timedelta(days=1), time.min, tzinfo=now.tzinfo)
+    message_service.transition(message, MessageStatus.SCHEDULED, fields={"scheduled_at": retry_at})
+    reason = "daily sending limit of the provider reached (SMTP 5.4.5)"
+    if (mailbox := message.thread.mailbox) is not None:
+        health_service.pause_for_send_limit(mailbox, now, reason=reason)
+        return DEFERRED
+    title = "SMTP daily sending limit reached"
+    alert_service.notify_once(
+        message.thread.channel, kind="smtp_send_limit", severity="high", title=title, day=now.date()
+    )
     return DEFERRED
 
 

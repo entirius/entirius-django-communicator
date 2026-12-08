@@ -65,7 +65,8 @@ def test_rewrite_edit_skip_over_api(draft, admin_api, toolbox):
 
     assert (rewritten["version"], rewritten["parent_id"], rewritten["subject"]) == (2, draft.pk, DRAFT["subject"])
     assert (edited.status_code, edited.json()["edited_by_human"]) == (201, True)
-    assert (skipped.json()["status"], skipped.json()["reject_reason"]) == ("rejected", "No")
+    assert (skipped.json()["status"], skipped.json()["reject_reason"]) == ("rejected", "other")  # free text: other
+    assert skipped.json()["review_notes"] == "No"
     assert admin_api.post(api_url(f"review/{draft.pk}/skip/"), {}, format="json").status_code == 409
 
 

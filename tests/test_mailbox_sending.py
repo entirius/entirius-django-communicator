@@ -12,10 +12,17 @@ import redis
 from django.contrib.auth import get_user_model
 from django.core import mail
 from django.core.mail import get_connection
+from django.test import override_settings
 
-from django_communicator.enums import MailboxState, MessageStatus
-from django_communicator.models import Mailbox, Message
-from django_communicator.services import counter_service, mail_builder, mailbox_service, send_service
+from django_communicator.enums import ChannelMode, MailboxState, MessageStatus
+from django_communicator.models import AddressStatus, Mailbox, Message, Suppression
+from django_communicator.services import (
+    channel_service,
+    counter_service,
+    mail_builder,
+    mailbox_service,
+    send_service,
+)
 from django_communicator.services.communicate_service import RecipientData, communicate
 from tests.conftest import CHANNEL_IDX, MONDAY_10, api_url
 from tests.factories import MAILBOX_SECRET, make_mailbox
@@ -260,3 +267,31 @@ def test_redis_failure_on_the_mailbox_place_gives_the_channel_place_back(policy,
         send_service.run_send_due()
 
     assert counter_service.sent_on(policy.channel, DAY) == 0 and len(mail.outbox) == 0
+
+
+def test_provider_daily_limit_pauses_the_mailbox_and_never_suppresses_the_recipient(policy, static_template, two_users):
+    (anna, first), _ = two_users
+    channel_service.set_mode(policy.channel, mode=ChannelMode.LIVE, live_enabled=True)
+    message = approved(user_id=anna.pk)
+    limit = smtplib.SMTPRecipientsRefused(
+        {"jan@example-shop-1.test": (550, b"5.4.5 Daily user sending limit exceeded.")}
+    )
+
+    with (
+        override_settings(ENVIRONMENT="production"),
+        mock.patch("django.utils.timezone.now", return_value=MONDAY_10),
+        mock.patch(SEND, side_effect=limit),
+        mock.patch(NOTIFY),
+    ):
+        assert run()["deferred"] == 1
+
+    message.refresh_from_db()
+    first.refresh_from_db()
+    assert (message.status, message.send_attempts, message.scheduled_at) == (
+        MessageStatus.SCHEDULED,
+        0,
+        MONDAY_10.replace(day=15, hour=0),
+    )
+    assert Suppression.objects.count() == 0 and AddressStatus.objects.count() == 0
+    assert first.paused_at is not None and "5.4.5" in first.pause_reason
+    assert counter_service.sent_on(policy.channel, MONDAY_10.date()) == 0
