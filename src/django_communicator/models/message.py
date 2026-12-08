@@ -35,6 +35,9 @@ class Message(BaseModel):
     )
     edited_by_human = models.BooleanField(default=False)
     composed = models.BooleanField(default=False, help_text="Written by hand through `compose()`.")
+    automated = models.BooleanField(
+        default=False, help_text="Drafted by automation (`communicate(automated=True)`): counted in the draft quota."
+    )
     referral_request = models.BooleanField(
         default=False, help_text="The answer to a wrong-person reply asking who the right person is."
     )
@@ -48,11 +51,25 @@ class Message(BaseModel):
     reviewed_at = models.DateTimeField(null=True, blank=True)
     reject_reason = models.CharField(max_length=255, blank=True, default="")
     review_notes = models.TextField(blank=True, default="")
+    escalation = models.ForeignKey(
+        "django_communicator.Escalation",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+        help_text="The open escalation of a draft in review; cleared when the draft is accepted or rejected.",
+    )
     legal_footer = models.TextField(blank=True, default="")
     footer_html = models.TextField(
         blank=True, default="", help_text="The HTML footer as sent, legal text included; empty = none or not sent."
     )
     scheduled_at = models.DateTimeField(null=True, blank=True)
+    forced_at = models.DateTimeField(
+        null=True, blank=True, help_text="Forced out of the queue (channel clock): past window, closed days and caps."
+    )
+    forced_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
     sent_at = models.DateTimeField(null=True, blank=True)
     send_attempted_at = models.DateTimeField(null=True, blank=True, help_text="Wall clock of the `sending` claim.")
     sequence_step = models.PositiveSmallIntegerField(null=True, blank=True, help_text="Set on sequence follow-ups.")

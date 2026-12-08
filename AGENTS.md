@@ -36,9 +36,10 @@ src/django_communicator/
 │               send_policy  send_window  sequence  sequence_step  text_pool  thread_pool_usage
 │               thread_sequence_state  mailbox  health (HealthPolicy, MailboxPauseLog)  mail_footer  reply
 │               inbound_quarantine  bulk_approval_log  address_status  reply_class_profile  reply_class_plan
+│               closed_period  escalation
 ├── schemas/    requests.py  responses.py (Pydantic)
 ├── api/admin/  urls.py  views/ (review, template, suppression, sending, sequence, thread, reply, mailbox, health,
-│               footer, approval — mounted before the channel include in the root urls.py, test)
+│               footer, draft_quota, approval — mounted before the channel include in the root urls.py, test)
 ├── api/public/ views (one-click unsubscribe page)  throttling
 ├── templates/  django_communicator/unsubscribe.html
 ├── services/   communicate_service (communicate)  drafting_service  render_service  template_service
@@ -55,10 +56,14 @@ src/django_communicator/
 │               suppression_service (scope, can_mail, explain)  address_service (status, DNS verification)
 │               reply_class_service (class of a reply, profile)  reply_plan_service (plan per class)
 │               resume_service (out-of-office resume)
+│               escalation_service (escalate a draft in review, targets, queue filter, journal)
+│               results_service (results per template version: summarize, total — public for other modules)
+│               draft_quota_service (daily quota of automated first drafts — public for other modules)
+│               review_stats_service (review activity per person and day — public for other modules)
 │               exceptions (ClientError: base of refusals shown to API clients)
 ├── signals/    __init__.py (message_approved, company_skipped, message_sent, sequence_finished,
 │               reply_received, optout_confirmed, message_bounced, draft_retry_requested, recipient_check,
-│               message_skipped)
+│               message_skipped, follow_up_requested)
 │               leads_receivers.py (contact_anonymised)
 ├── tasks/      send_due  schedule_follow_ups  poll_inbox  record_objection  retry_failed_drafts  reverify_addresses
 │               resume_paused_sequences
@@ -78,10 +83,12 @@ Flow: caller `communicate()` → `Message` (`review_required` | `approved` | `fa
 | Allowed status changes | `enums.MESSAGE_STATUS_TRANSITIONS`; diagram in `docs/concept.md` |
 | The `communicate()` contract | `services/communicate_service.py`; `docs/concept.md` § communicate() |
 | The live double gate | `channel_service.live_allowed`; `docs/concept.md` § Sending |
-| Cap, spread quota, next slot | `policy_service.py`, `counter_service.py`; per mailbox `mailbox_service.effective_cap` |
+| Cap, spread quota, next slot, open days (closed periods), forced send | `policy_service.py`, `counter_service.py`, `send_service.force_send`; per mailbox `mailbox_service.effective_cap` |
+| Daily draft quota, review activity per person and day | `draft_quota_service.py`, `review_stats_service.py`; `docs/concept.md` § Review |
 | Mailboxes, needs_login, pause, health | `docs/concept.md` § Mailboxes; `docs/operations.md` § Mailboxes |
 | Inbound order (duplicate → DSN → complaint → thread → auto → class → opt-out → reply) | `inbound_service.ingest`; `docs/concept.md` § Inbound |
 | Request / response shape, auth, errors | `docs/api.md`; `schemas/`; `docs/openapi.yaml` |
+| Results per template version, preview on unsaved content (services for other modules) | `results_service.py`, `preview_service.py`; `docs/concept.md` § Templates and versions |
 | Tasks, queues, alerts, what to watch, live checklist | `docs/operations.md` |
 | Which test file covers what; BDD and e2e in the entirius-zeno harness | `docs/testing.md` |
 | What changed and why | `CHANGELOG.md` |

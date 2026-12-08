@@ -48,6 +48,11 @@ Install-time traps (once backend, queues, OAS 3.1, `SECRET_KEY`, SMTP channel co
 - **The approval routes are declared before the `<channel_idx>/` include** (`urls.py`). A channel idx `approvals`
   would be unreachable; `communicator.reserved_idx` (an error, DB-bound) names it.
 
+- **An escalation closes only through `message_service.transition`** (approved / rejected clear
+  `Message.escalation`); a new version inherits it (`VERSION_INHERITED_FIELDS`). `Escalation` rows are never updated
+  or deleted — they are the journal on the thread timeline. A new review list or inbox must pass its `escalated`
+  filter through `escalation_service.filter_queue`, or escalated drafts leak back into everyone's queue.
+
 ## Sending
 
 - **`delivery_service.deliver` has one caller, `send_service`.** `tests/test_sending.py` greps for
@@ -74,6 +79,19 @@ Install-time traps (once backend, queues, OAS 3.1, `SECRET_KEY`, SMTP channel co
   writes a password column unless a new password is sent: an undecryptable password reads as `""`, and a full
   `save()` would destroy the ciphertext.
 - **A channel without a `SendPolicy` never sends** — `run_send_due` iterates policies, not channels.
+- **A provider's daily sending limit is never a hard bounce** (`delivery_service.is_send_limit`: `5.4.5` or the
+  provider's words, even with code 550): the mailbox is paused and the message waits for the next channel day. Check
+  it before the hard-bounce codes when touching SMTP error handling.
+- **A forced message bypasses time and volume only** (`send_service.force_send`, `Message.forced_at`): window,
+  closed days, run budget and both caps; never mode, the live gate, the mailbox hold, suppression or preflight. Its
+  place is still reserved (with a cap of None), so `sent_today` includes it. Only `composed` messages may be forced;
+  a forced message still needs its channel's `SendPolicy` to be visited at all.
+- **The draft quota is advisory** (`draft_quota_service`): communicator counts and answers, the drafting caller
+  (leads) stops. It is 0 on every day that is not an open sending day (weekends and holidays with
+  `business_days_only`, closed periods) — a test of a drafting caller must freeze the channel clock on an open day.
+  It counts only messages created with `communicate(automated=True)`; a caller that forgets the flag is never
+  limited. The day's bounds are moved by the channel clock's offset (`clock_service.offset_for`), so
+  a dev clock override counts the drafts written while it stands.
 - **`COMMUNICATOR_SEND_INTERVAL_MIN` must match the beat crontab** — the spread quota counts runs from it.
 - **A bad stored `country` / `timezone` answers 409 `CHANNEL_CONFIG_INVALID`** from every admin view that
   loads the policy, never 500; `Channel.clean()` and `save()` validate both.
@@ -99,6 +117,17 @@ Install-time traps (once backend, queues, OAS 3.1, `SECRET_KEY`, SMTP channel co
   `remove_text` blocks a concurrent usage insert between the check and the delete.
 - **Step templates are resolved with `requires_review=False`** — only an `auto_approve` static template
   sends without review; anything else lands in the review queue.
+
+- **`days_after_previous` counts open days of the send policy**, not calendar days (`sequence_service.due_after`):
+  weekends and holidays with `business_days_only`, and closed periods always. A follow-up is never created on a
+  closed day (`run_follow_ups` asks once per channel and run). Never add `timedelta(days=...)` to a due date.
+- **`follow_up_requested` is synchronous and runs inside the follow-up's transaction** (`send_robust` in a savepoint)
+  — a receiver stays cheap. Only a returned non-empty string vetoes and stops the sequence for good (`blocked`, never
+  resumed by itself); a receiver that raises only postpones the follow-up to the next tick (no stop, no step advance),
+  so a receiver that always raises holds the sequence until it is fixed. One failing thread never stops
+  `run_follow_ups` for the others (`_schedule_logged` logs and goes on).
+- **A channel with an invalid country or timezone arms follow-ups in calendar days** (`due_after` logs a warning) and
+  creates none (`_is_open_day` is false), so arming, resuming or rejecting a draft never fails on it.
 
 - **Autostart fires once per thread, ever.** `sequence_service._autostart` skips a thread with any
   `ThreadSequenceState` row and a message without a template version; a stopped thread is never restarted.

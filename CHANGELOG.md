@@ -1,5 +1,115 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **Veto of a follow-up by the owner of the subject.** New synchronous signal
+  `follow_up_requested(sender=Thread, thread=..., step=<SequenceStep>)`, sent before a sequence follow-up is created.
+  A receiver that returns a non-empty reason vetoes it: no follow-up is created and the thread's sequence stops with
+  the new stop reason `blocked` (`SequenceStopReason.BLOCKED`); the reason is logged. None or "" allows it; only a
+  returned string vetoes. Sent with `send_robust` in a savepoint: a receiver that raises means "not now" (logged; no
+  follow-up, no stop, no step advance; the next tick asks again). Migration `0029_sequence_stop_blocked` (choices
+  only).
+- **Closed days of sending.** New model `ClosedPeriod` (`start_date`, `end_date`, both inclusive, `label`) on the
+  send policy, migration `0030_closed_periods`. A closed day is never a business day, whatever `business_days_only`
+  says: nothing is sent (approved mail waits for the first open window after the period, as for a weekend) and no
+  follow-up is created (a due follow-up is created on the first open day after it). Admin API (area
+  `communicator.settings`): `GET/POST policy/closed-periods/`, `GET/PUT/DELETE policy/closed-periods/<id>/`;
+  `GET/PUT policy/` answers `closed_periods` (PUT keeps them). Django admin: an inline on the send policy.
+- **Escalating a draft in review.** `POST review/<id>/escalate/` (`{to_user_id?, note}`, same permission as the other
+  review actions) hands a `review_required` draft to another reviewer with a note; omitted `to_user_id` = the
+  channel's new default `Channel.escalation_target` (`GET/PATCH channel/` field `escalation_target_id`, answer also
+  `escalation_target`). The target must be active staff who may review (with django_access enforcing:
+  `communicator.review:write`), never the escalator (400 on `to_user_id`). New model `Escalation` (by, to, note,
+  time; the journal, never changed) and `Message.escalation` (the open one), migration `0031_escalations`. The draft
+  leaves every review queue but the target's: `review/`, `review/next/` and `approvals/` take
+  `escalated=none|only|me|all` (default `none`); messages and approval rows carry `escalation`. Accept and reject
+  (also bulk approval and withdraw) close the escalation, an edit or rewrite keeps it on the new version, escalating
+  again re-targets. The `escalated` filter applies to `review_required` only; an escalation whose target was deleted,
+  deactivated or may no longer review is orphaned and its draft is back in the default queue. Bulk approval refuses a
+  draft escalated to someone else (`failed[id] = "escalated"`); a single accept or skip by any reviewer stays allowed.
+  The target gets a personal notification per escalation (django_notifications `recipient_user_id`, role
+  `communicator_review`, `subject_ref` `communicator.Message:<id>`, title `Draft #<id> (<template key>) escalated to
+  you, escalation #<n>`: no personal data, no note in the body). The thread timeline shows each escalation
+  (`kind=escalation`, `direction` `""`, with `escalated_by`, `escalated_to`, `escalation_note`).
+  `GET review/escalation-targets/?search=` lists who can take one and the channel default (`default_id` null when
+  that person can no longer take escalated drafts).
+- **Results per template version.** New public service `results_service.summarize(messages, *, date_from=None,
+  date_to=None, zone=None) -> list[VersionResult]` (days read in `zone`, the server time zone without one; the admin
+  endpoints pass the channel's) (and `total(results) -> Counts`) for other modules: per template version,
+  sent (delivered), human replies by class and the reply rate, drafts rejected or skipped by a reviewer with their
+  reasons, hard bounces and suspected opt-outs; hand-written messages left out, follow-ups under their step's
+  template; the send day dates sent and replies, the review day rejects; three queries. Admin API (area
+  `communicator.content`): `GET templates/<id>/results/?date_from=&date_to=` and `GET results/?date_from=&date_to=`.
+- **Preview on unsaved template content (prompt workbench).** `preview_service.generate_preview(template, context, *,
+  version_fields=None)` drafts on unsaved `subject` / `body` / `json_schema` / `model` over the current version,
+  validated as a save would, and saves nothing. `POST templates/<id>/test-generate/` takes the same content as an
+  optional `version` object (backwards compatible) and answers `cost` (the toolbox's, null when none) next to
+  `usage`; refused content is a 400 on `version` / `version.<field>`.
+- **Send now, outside the queue (S13).** `POST messages/<id>/send-now/` takes an optional body `{force: bool}`
+  (default false = the old behaviour, same permission). `force: true` on a hand-written (`composed`) message, by its author (anyone else needs
+  `communicator.settings:write`; a superuser while the access gate is off), stamps
+  the new `Message.forced_at` (channel clock) and `Message.forced_by` and moves `scheduled_at` to now; the next
+  `send_due` run delivers it past the sending window, closed days, the run budget and the daily caps of channel and
+  mailbox (warm-up included). It still reserves its place, so it counts in the day's total and leaves less for the
+  queue. Mode, the live gate, the mailbox hold, suppression and preflight still apply. Any other message answers 409
+  `FORCE_NOT_ALLOWED` (`send_service.ForceNotAllowedError`, also "only the author can force"); a soft-bounced message
+  whose retry is still ahead answers 409 `RETRY_WAIT` (`RetryWaitError`). Message answers carry `forced_at` and `forced_by_id`;
+  the thread timeline adds an entry `kind=forced` with `forced_by` (display name). Service:
+  `send_service.force_send(message, *, user)`.
+- **Daily quota of automated first drafts (S14).** New channel setting `Channel.draft_quota_percent` (default 125,
+  0–500, 0 = none) through `GET/PATCH channel/`. New public service `draft_quota_service`:
+  `remaining_today(channel_idx) -> int` and `quota_status(channel_idx) -> {cap, open_day, percent, quota, used,
+  remaining}`; `cap` = the policy's `daily_cap`, lowered to the sum of today's mailbox caps (warm-up included) when
+  every new thread sends from a capped mailbox, 0 without a policy; `quota = floor(cap × percent / 100)` on an open
+  sending day, 0 on a day that is not (`open_day` false: a weekend or holiday with `business_days_only`, a closed
+  period, or no send policy), so drafts do not pile up while nothing leaves; `used` = automated
+  first drafts (outbound, `automated`, version 1, no `sequence_step`, not suppressed) created on the channel-local day
+  of the channel clock (bounds moved by a development clock's offset); the cap sums only mailboxes that can send now
+  (not paused, disabled or needing a login). Admin API (area `communicator.review`): `GET drafts/quota/`. Communicator does not
+  refuse drafts itself; the drafting caller (leads) stops at 0.
+- **Review activity per person and day (F13).** New public service
+  `review_stats_service.per_person_day(channel_idx, date_from, date_to) -> dict[(user_id, date), {accepted, edited,
+  rejected, escalated}]`, channel-local days, four aggregate queries; definitions in `docs/concept.md` § Review.
+- Migration `0032_force_send_draft_quota` (`Channel.draft_quota_percent`, `Message.forced_at`, `Message.forced_by`).
+- **Reason of a rejected draft (F18).** `skip/`, `skip-company/` and bulk reject take `reason` (a code of the new
+  `GET review/reject-reasons/`: `off_tone`, `wrong_facts`, `wrong_person`, `not_a_fit`, `duplicate`, `other`; enum
+  `RejectReason`) and an optional `note` (≤ 1000 chars; required with `other`, else 400). The code goes to
+  `reject_reason`, the note to `review_notes`. Both stay optional; a `reason` that is not a code (older clients' free
+  text) is stored as `other` with the text as the note. `message_skipped` and `company_skipped` carry `reason` and
+  `note` (`company_skipped` newly); `review_service.skip` / `skip_company` and `approval_service.bulk` take `note`.
+- **Provider's daily sending limit.** An SMTP refusal naming the sender's daily limit (`5.4.5`, "daily sending
+  limit", Gmail's "Daily user sending limit exceeded") no longer counts as a hard bounce even with code 550: nobody
+  is suppressed, the message goes back to `scheduled` for the next channel day without an attempt counted, and the
+  thread's mailbox is paused (`HealthTrigger.SEND_LIMIT`, logged, `high` alert); without a mailbox the channel is
+  alerted once a day.
+- `communicate(..., automated=False)` and `Message.automated`: a draft of automation (a rule, a rotation). Migration
+  `0033_message_automated` (field, the `send_limit` pause trigger, and a data step marking the outbound first
+  versions of the last two days that are not hand-written, follow-ups or referral requests as automated, so the
+  quota of the deploy day keeps counting them).
+- Message answers carry `composed` and `created_by_id`; the inbox `waiting` row `composed`, `created_by_id` and
+  `forced_at` (the CMS offers force only to the author).
+- `clock_service.offset_for(channel)`: how far a development clock override stands from the wall clock.
+
+### Changed
+
+- **`days_after_previous` counts open days, not calendar days — on every channel.** A follow-up step's delay is now
+  counted in open days of the channel's send policy: weekends and the channel country's holidays are skipped when
+  `business_days_only` is on (the default), closed periods always; the due time keeps the wall-clock time of the
+  previous delivery. A 3-day follow-up after a Friday mail is due on Wednesday, no longer on Monday; a 5-day one after
+  a Monday mail is due the next Monday, no longer on Saturday. Calendar days remain only for a channel without a send
+  policy (which never sends) or with `business_days_only` off and no closed period. Due dates already stored are not
+  recomputed; the next arm (a delivery, a rejected follow-up, a resume) uses the new rule.
+- Follow-ups are created only on an open day of the send policy (before, a due follow-up was created on a Saturday
+  and waited there for Monday's window).
+- `sequence_service.due_after` falls back to calendar days (with a warning) when the channel's country or timezone is
+  invalid, so arming, resuming and rejecting a follow-up never fail on it; `run_follow_ups` logs and skips a thread
+  whose follow-up raises anything unexpected instead of stopping the run for every channel.
+- The thread timeline answers one more query (the escalations), the conversation and thread lists one more (the
+  closed periods of the policy).
+- `docs/openapi.yaml` regenerated (also picks up the `example-store` examples of 0.5.1).
+
 ## 0.5.1 — 2026-11-29
 
 ### Changed

@@ -7,17 +7,20 @@ approve / reject with a size limit and a log of who did it. Single-message revie
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any
 
 from django.db.models import Count, Q, QuerySet
 
 from django_communicator import settings as communicator_settings
 from django_communicator.enums import Direction, MessageStatus
 from django_communicator.models import BulkApprovalLog, Mailbox, Message
-from django_communicator.services import message_service, review_service
+from django_communicator.services import escalation_service, message_service, review_service
+from django_communicator.services.escalation_service import EscalatedFilter
 from django_communicator.services.exceptions import ClientError
 
 APPROVE, REJECT = "approve", "reject"
 NOT_FOUND = "message not found"
+ESCALATED = "escalated"
 NO_MAILBOX = "none"
 
 
@@ -32,14 +35,27 @@ class Filters:
     search: str = ""
     min_age_hours: float | None = None
     mailbox: int | None = None
+    escalated: EscalatedFilter = "none"
+    user: Any = None
+
+
+_RELATED = (
+    "thread__channel",
+    "thread__mailbox",
+    "template_version__template",
+    "escalation__escalated_by",
+    "escalation__escalated_to",
+)
 
 
 def pending(filters: Filters, now: datetime) -> QuerySet[Message]:
     """Outbound drafts in `review_required`, oldest first. `search` matches the subject reference and label, the
-    recipient address or name and the subject."""
-    rows = Message.objects.select_related("thread__channel", "thread__mailbox", "template_version__template").filter(
+    recipient address or name and the subject; `escalated` as `escalation_service.filter_queue` (default: drafts
+    nobody escalated) for `user`."""
+    rows = Message.objects.select_related(*_RELATED).filter(
         status=MessageStatus.REVIEW_REQUIRED, direction=Direction.OUT
     )
+    rows = escalation_service.filter_queue(rows, filters.escalated, filters.user)
     if filters.mailbox is not None:
         rows = rows.filter(thread__mailbox_id=filters.mailbox)
     if filters.channel_idx:
@@ -80,8 +96,9 @@ def mailboxes_of(rows: QuerySet[Message]) -> QuerySet[Mailbox]:
     return Mailbox.objects.select_related("user").filter(pk__in=ids).order_by("address", "pk")
 
 
-def bulk(*, user, action: str, ids: list[int], reason: str = "") -> BulkApprovalLog:
-    """Approve or reject each id on its own (a failing draft never blocks the others) and log the batch — unless
+def bulk(*, user, action: str, ids: list[int], reason: str = "", note: str = "") -> BulkApprovalLog:
+    """Approve or reject each id on its own (a failing draft never blocks the others, a draft escalated to someone
+    else is refused as `escalated`) and log the batch — unless
     nothing was changed and nothing refused (the returned log is then not saved).
 
     Raises `BulkLimitError` above `COMMUNICATOR_BULK_APPROVAL_MAX` ids and `ValueError` for an unknown action."""
@@ -91,12 +108,13 @@ def bulk(*, user, action: str, ids: list[int], reason: str = "") -> BulkApproval
     limit = communicator_settings.COMMUNICATOR_BULK_APPROVAL_MAX
     if len(ids) > limit:
         raise BulkLimitError(f"at most {limit} drafts per request")
-    related = ("thread__channel", "thread__mailbox", "template_version__template")
+    related = ("thread__channel", "thread__mailbox", "template_version__template", "escalation")
     found = Message.objects.select_related(*related).in_bulk(ids)
+    live = escalation_service.live_target_ids()
     done, failed = [], {}
     try:  # an unexpected error still logs the ids already changed
         for pk in ids:
-            if (problem := _apply(found.get(pk), user, action, reason)) is None:
+            if (problem := _apply(found.get(pk), user, action, (reason, note), live)) is None:
                 done.append(pk)
             else:
                 failed[str(pk)] = problem
@@ -107,15 +125,18 @@ def bulk(*, user, action: str, ids: list[int], reason: str = "") -> BulkApproval
     return log
 
 
-def _apply(message: Message | None, user, action: str, reason: str) -> str | None:
-    """None when done, else the client-facing reason."""
+def _apply(message: Message | None, user, action: str, why: tuple[str, str], live: set[int]) -> str | None:
+    """None when done, else the client-facing reason. A draft escalated to another live target is refused
+    (`escalated`): only its target acts on it in bulk; a single accept or skip by anyone stays allowed."""
     if message is None or message.direction != Direction.OUT:
         return NOT_FOUND
+    if escalation_service.held_by_other(message, user, live):
+        return ESCALATED
     try:
         if action == APPROVE:
             review_service.accept(message, user=user)
         else:
-            review_service.skip(message, user=user, reason=reason)
+            review_service.skip(message, user=user, reason=why[0], note=why[1])
     except (message_service.InvalidTransitionError, review_service.ReviewError) as error:
         return error.client_message
     return None

@@ -8,7 +8,7 @@ from django.db import transaction
 from django_communicator.enums import ChannelMode
 from django_communicator.models import Channel
 
-CHANNEL_CONFIG_FIELDS = ("mode", "sandbox_mailbox", "live_enabled")
+CHANNEL_CONFIG_FIELDS = ("mode", "sandbox_mailbox", "live_enabled", "draft_quota_percent")
 
 
 def get_channel(idx: str) -> Channel:
@@ -18,7 +18,8 @@ def get_channel(idx: str) -> Channel:
 
 @transaction.atomic
 def set_mode(channel: Channel, **changes) -> Channel:
-    """Apply `mode`, `sandbox_mailbox`, `live_enabled`; raises `ValidationError` on an unsafe combination (C-30)."""
+    """Apply `mode`, `sandbox_mailbox`, `live_enabled`, `draft_quota_percent` (None keeps a field); raises
+    `ValidationError` on an unsafe combination (C-30)."""
     locked = Channel.objects.select_for_update().get(pk=channel.pk)
     for name in CHANNEL_CONFIG_FIELDS:
         if changes.get(name) is not None:

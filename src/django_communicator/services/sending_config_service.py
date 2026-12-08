@@ -2,7 +2,8 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Configuration writes of the sending layer: send policy with windows, sequences with steps, text pools."""
+"""Configuration writes of the sending layer: send policy with windows and closed periods, sequences with steps, text
+pools."""
 
 from typing import Any
 
@@ -12,6 +13,7 @@ from django.utils import timezone
 
 from django_communicator.models import (
     Channel,
+    ClosedPeriod,
     SendPolicy,
     SendWindow,
     Sequence,
@@ -23,6 +25,7 @@ from django_communicator.services.exceptions import ClientError
 
 _EDITABLE_TEXT_FIELDS = frozenset({"body", "is_active"})
 _EDITABLE_SEQUENCE_FIELDS = frozenset({"is_active", "autostart"})
+_CLOSED_PERIOD_FIELDS = frozenset({"start_date", "end_date", "label"})
 
 
 _AUTOSTART_TAKEN = "the channel already has an autostart sequence"
@@ -44,6 +47,41 @@ def save_policy(channel: Channel, *, windows: list[dict], **fields) -> SendPolic
     policy.windows.all().delete()
     SendWindow.objects.bulk_create(SendWindow(policy=policy, **window) for window in windows)
     return SendPolicy.objects.select_related("channel").prefetch_related("windows").get(pk=policy.pk)
+
+
+def list_closed_periods(policy: SendPolicy) -> QuerySet[ClosedPeriod]:
+    return ClosedPeriod.objects.filter(policy=policy).order_by("start_date", "end_date", "pk")
+
+
+def get_closed_period(policy: SendPolicy, pk: int) -> ClosedPeriod:
+    """Raises `ClosedPeriod.DoesNotExist` when it is not in this policy."""
+    return ClosedPeriod.objects.get(policy=policy, pk=pk)
+
+
+def create_closed_period(policy: SendPolicy, fields: dict[str, Any]) -> ClosedPeriod:
+    """Raises `ValueError` for a field outside the whitelist; `ValidationError` when it ends before it starts."""
+    period = ClosedPeriod(policy=policy)
+    return _save_closed_period(period, fields)
+
+
+def update_closed_period(period: ClosedPeriod, fields: dict[str, Any]) -> ClosedPeriod:
+    """Replaces dates and label; raises as `create_closed_period`."""
+    return _save_closed_period(period, fields)
+
+
+def _save_closed_period(period: ClosedPeriod, fields: dict[str, Any]) -> ClosedPeriod:
+    invalid = set(fields) - _CLOSED_PERIOD_FIELDS
+    if invalid:
+        raise ValueError(f"Fields not editable on a closed period: {sorted(invalid)}")
+    for field, value in fields.items():
+        setattr(period, field, value)
+    period.full_clean()
+    period.save()
+    return period
+
+
+def delete_closed_period(period: ClosedPeriod) -> None:
+    period.delete()
 
 
 def list_sequences(channel: Channel) -> QuerySet[Sequence]:

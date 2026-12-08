@@ -9,6 +9,10 @@ Due = outbound `approved`/`scheduled` with `scheduled_at` empty or reached on th
 (atomic in Redis) — the channel cap and, for a thread with a mailbox, the mailbox cap (`effective_cap`, warm-up
 included) — and is then claimed `sending` by `delivery_service`, so overlapping runs never send twice. On a live
 channel the run starts with the health check, which may pause a mailbox.
+
+A forced message (`force_send`, S13: hand-written only) leaves in the next run past the window, the closed days, the
+run budget and both caps; its place is still counted, so it lowers what the rest of the day may send. Mode, mailbox
+hold, suppression and preflight apply as to every message.
 """
 
 import logging
@@ -27,13 +31,25 @@ from django_communicator.services import (
     delivery_service,
     health_service,
     mailbox_service,
+    permission_service,
     policy_service,
 )
+from django_communicator.services.exceptions import ClientError
 from django_communicator.services.message_service import InvalidTransitionError
 
 logger = logging.getLogger(__name__)
 
 DUE_STATUSES = (MessageStatus.APPROVED, MessageStatus.SCHEDULED)
+FORCE_OTHERS_PERMISSION = "communicator.settings:write"
+
+
+class ForceNotAllowedError(ClientError):
+    """Only a hand-written (`composed`) message may be forced out of the queue, and only by its author (or a person
+    who may change the channel's sending settings)."""
+
+
+class RetryWaitError(ClientError):
+    """A soft-bounced message waits for its retry; forcing it would skip the wait."""
 
 
 def due_messages(channel: Channel, now: datetime) -> QuerySet[Message]:
@@ -71,11 +87,13 @@ def _run_channel(channel: Channel) -> Counter:
 
 
 def _send_channel(policy: SendPolicy, now: datetime) -> Counter:
-    """Due order; once the run budget is used up the rest waits for a later run (spread, C-17)."""
+    """Due order; once the run budget is used up the rest waits for a later run (spread, C-17). A forced message
+    goes regardless of the budget (0 outside the window and on closed days) and does not use it up."""
     counts, budget = Counter(), policy_service.run_budget(policy, now)
     for message in list(due_messages(policy.channel, now)):
-        outcome = _deliver_within_cap(policy, message, now) if budget > 0 else delivery_service.DEFERRED
-        if outcome == MessageStatus.SENT:
+        forced = message.forced_at is not None
+        outcome = _deliver_within_cap(policy, message, now) if forced or budget > 0 else delivery_service.DEFERRED
+        if outcome == MessageStatus.SENT and not forced:
             budget -= 1
         counts[outcome] += 1
     return counts
@@ -84,12 +102,13 @@ def _send_channel(policy: SendPolicy, now: datetime) -> Counter:
 def _deliver_within_cap(policy: SendPolicy, message: Message, now: datetime) -> str:
     """Reserve a place under the caps before delivering; give it back unless the message was sent.
 
-    A soft-bounce retry took its place when it was first sent, so it does not count again.
+    A soft-bounce retry took its place when it was first sent, so it does not count again. A forced message is
+    counted without a cap.
     """
     if message.bounce_retry_at is not None:
         return delivery_service.deliver(message, now=now)
     day, mailbox = policy_service.channel_day(policy, now), message.thread.mailbox
-    if not _reserve(policy, mailbox, day):
+    if not _reserve(policy, mailbox, day, forced=message.forced_at is not None):
         return delivery_service.DEFERRED
     try:
         outcome = delivery_service.deliver(message, now=now)
@@ -101,15 +120,16 @@ def _deliver_within_cap(policy: SendPolicy, message: Message, now: datetime) -> 
     return outcome
 
 
-def _reserve(policy: SendPolicy, mailbox: Mailbox | None, day: date) -> bool:
+def _reserve(policy: SendPolicy, mailbox: Mailbox | None, day: date, *, forced: bool) -> bool:
     """Channel place first, then the mailbox place; a refused or failed mailbox reservation gives the channel one
-    back."""
-    if not counter_service.reserve(policy.channel, day, policy.daily_cap):
+    back. `forced` counts both places without a cap."""
+    if not counter_service.reserve(policy.channel, day, None if forced else policy.daily_cap):
         return False
     if mailbox is None:
         return True
+    cap = None if forced else mailbox_service.effective_cap(mailbox, day)
     try:
-        reserved = counter_service.reserve_mailbox(mailbox.pk, day, mailbox_service.effective_cap(mailbox, day))
+        reserved = counter_service.reserve_mailbox(mailbox.pk, day, cap)
     except redis.RedisError:
         _release(policy.channel, None, day)
         raise
@@ -139,11 +159,44 @@ def send_now(message: Message) -> Message:
     return message
 
 
+def force_send(message: Message, *, user) -> Message:
+    """S13: a hand-written message waiting to be sent is marked forced (`forced_at` on the channel clock,
+    `forced_by`) and due now; the next run sends it past the window, the closed days and the caps. Forcing again
+    re-stamps it. Raises `ForceNotAllowedError` for any other message and `InvalidTransitionError` when it does not
+    wait to be sent. Another person than the author needs `communicator.settings:write` (`_may_force`); a soft-bounced
+    message waiting for its retry raises `RetryWaitError`."""
+    if not message.composed:
+        raise ForceNotAllowedError(f"message {message.pk} is not hand-written; only those can be forced")
+    if not _may_force(message, user):
+        raise ForceNotAllowedError("only the author can force")
+    now = clock_service.now_for(message.thread.channel)
+    if message.bounce_retry_at is not None and message.bounce_retry_at > now:
+        raise RetryWaitError(f"message {message.pk} waits for its soft-bounce retry")
+    marks = {"scheduled_at": now, "forced_at": now, "forced_by": user}
+    if not Message.objects.filter(pk=message.pk, status__in=DUE_STATUSES).update(**marks):
+        raise InvalidTransitionError(f"message {message.pk} is not waiting to be sent")
+    for name, value in marks.items():
+        setattr(message, name, value)
+    return message
+
+
+def _may_force(message: Message, user) -> bool:
+    """The author; anyone else only with `communicator.settings:write` (gate enforcing) or as a superuser (gate off,
+    observe, or no django_access)."""
+    if message.created_by_id == user.pk:
+        return True
+    if permission_service.enforced():
+        return permission_service.holds(user, FORCE_OTHERS_PERMISSION)
+    return user.is_superuser
+
+
 def next_slot_for(message: Message, policy: SendPolicy | None) -> datetime | None:
     """When a waiting message can leave at the earliest; None when it is not waiting or the channel has no policy."""
     if policy is None or message.status not in DUE_STATUSES:
         return None
     now = clock_service.now_for(policy.channel)
+    if message.forced_at is not None:
+        return max(now, message.scheduled_at or now)
     return policy_service.next_slot(policy, max(now, message.scheduled_at or now))
 
 

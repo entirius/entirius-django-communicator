@@ -14,6 +14,7 @@ groups:
       - Channel
       - Thread
       - Message
+      - Escalation
       - MessageTemplateVersion
       - Suppression
   - name: sending
@@ -22,6 +23,7 @@ groups:
       - Channel
       - SendPolicy
       - SendWindow
+      - ClosedPeriod
       - Sequence
       - SequenceStep
       - TextPool
