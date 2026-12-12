@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## Unreleased
 
 ### Added
 
@@ -47,7 +47,7 @@
   validated as a save would, and saves nothing. `POST templates/<id>/test-generate/` takes the same content as an
   optional `version` object (backwards compatible) and answers `cost` (the toolbox's, null when none) next to
   `usage`; refused content is a 400 on `version` / `version.<field>`.
-- **Send now, outside the queue (S13).** `POST messages/<id>/send-now/` takes an optional body `{force: bool}`
+- **Send now, outside the queue.** `POST messages/<id>/send-now/` takes an optional body `{force: bool}`
   (default false = the old behaviour, same permission). `force: true` on a hand-written (`composed`) message, by its author (anyone else needs
   `communicator.settings:write`; a superuser while the access gate is off), stamps
   the new `Message.forced_at` (channel clock) and `Message.forced_by` and moves `scheduled_at` to now; the next
@@ -58,7 +58,7 @@
   whose retry is still ahead answers 409 `RETRY_WAIT` (`RetryWaitError`). Message answers carry `forced_at` and `forced_by_id`;
   the thread timeline adds an entry `kind=forced` with `forced_by` (display name). Service:
   `send_service.force_send(message, *, user)`.
-- **Daily quota of automated first drafts (S14).** New channel setting `Channel.draft_quota_percent` (default 125,
+- **Daily quota of automated first drafts.** New channel setting `Channel.draft_quota_percent` (default 125,
   0–500, 0 = none) through `GET/PATCH channel/`. New public service `draft_quota_service`:
   `remaining_today(channel_idx) -> int` and `quota_status(channel_idx) -> {cap, open_day, percent, quota, used,
   remaining}`; `cap` = the policy's `daily_cap`, lowered to the sum of today's mailbox caps (warm-up included) when
@@ -69,11 +69,11 @@
   of the channel clock (bounds moved by a development clock's offset); the cap sums only mailboxes that can send now
   (not paused, disabled or needing a login). Admin API (area `communicator.review`): `GET drafts/quota/`. Communicator does not
   refuse drafts itself; the drafting caller (leads) stops at 0.
-- **Review activity per person and day (F13).** New public service
+- **Review activity per person and day.** New public service
   `review_stats_service.per_person_day(channel_idx, date_from, date_to) -> dict[(user_id, date), {accepted, edited,
   rejected, escalated}]`, channel-local days, four aggregate queries; definitions in `docs/concept.md` § Review.
 - Migration `0032_force_send_draft_quota` (`Channel.draft_quota_percent`, `Message.forced_at`, `Message.forced_by`).
-- **Reason of a rejected draft (F18).** `skip/`, `skip-company/` and bulk reject take `reason` (a code of the new
+- **Reason of a rejected draft.** `skip/`, `skip-company/` and bulk reject take `reason` (a code of the new
   `GET review/reject-reasons/`: `off_tone`, `wrong_facts`, `wrong_person`, `not_a_fit`, `duplicate`, `other`; enum
   `RejectReason`) and an optional `note` (≤ 1000 chars; required with `other`, else 400). The code goes to
   `reject_reason`, the note to `review_notes`. Both stay optional; a `reason` that is not a code (older clients' free
@@ -117,6 +117,14 @@
   now leave in one SMTP transaction. A refusal of the recipient at RCPT while a copy is accepted still fails the
   message (`failed`, suppression on a hard code): the send reads the refused addresses that the SMTP backend would
   otherwise drop. A refused copy is logged and changes nothing.
+
+### Upgrade
+
+- `manage.py migrate` (`0029` to `0033`).
+- **Follow-ups leave later than before**: their delay counts open days. A sequence meant in calendar days needs smaller
+  numbers in `days_after_previous`.
+- Automated first drafts have a daily quota, 125 % of the sending cap by default. It is enforced by the drafting module
+  (django-leads 0.6.0); raise `draft_quota_percent` when reviewers want a longer queue.
 
 ## 0.5.1 — 2026-11-29
 
