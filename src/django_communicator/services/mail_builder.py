@@ -17,7 +17,7 @@ from email.policy import EmailPolicy
 from email.utils import parseaddr
 
 from django.conf import settings
-from django.core.mail import EmailMultiAlternatives
+from django.core.mail import EmailMultiAlternatives, get_connection
 from django.core.mail.backends.base import BaseEmailBackend
 from django.utils.html import escape
 from django_email.domain import EmailDomain
@@ -56,8 +56,10 @@ class UnsubscribeMail(EmailMultiAlternatives):
         refused at RCPT and raises only when all were refused, so a refused recipient next to an accepted copy is
         raised here as `SMTPRecipientsRefused`; a refused copy is only logged."""
         refused: dict[str, tuple[int, bytes]] = {}
-        _record_refusals(self.get_connection(fail_silently), refused)
-        sent = super().send(fail_silently)
+        if self.connection is None:  # Django 6.1 has no `EmailMessage.get_connection()`
+            self.connection = get_connection(fail_silently=fail_silently)
+        _record_refusals(self.connection, refused)
+        sent = super().send()  # the connection carries `fail_silently`; 6.1 refuses both at once
         _raise_refused_recipient(refused, self.to)
         return sent
 

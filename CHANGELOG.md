@@ -117,6 +117,9 @@
   now leave in one SMTP transaction. A refusal of the recipient at RCPT while a copy is accepted still fails the
   message (`failed`, suppression on a hard code): the send reads the refused addresses that the SMTP backend would
   otherwise drop. A refused copy is logged and changes nothing.
+- Sending works on Django 6.1, which removed `EmailMessage.get_connection()`; every send raised `AttributeError` there.
+- The `notifications` extra needs `entirius-django-notifications` 0.3.0: an older one has no personal notifications, so
+  the notice of an escalated draft was lost.
 
 ### Upgrade
 
