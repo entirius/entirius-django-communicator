@@ -30,6 +30,31 @@ optional `json_schema`). Every content change — subject, body, json_schema, mo
 (C-29). A message points at the version it was rendered with, so editing a template never changes an
 existing draft.
 
+**Preview and the prompt workbench.** `preview_service.generate_preview(template, context, *, version_fields=None)`
+renders and, for `ai_prompt`, drafts once through the toolbox (tag `communicator.test_generate`) without writing
+anything. `version_fields` (any of `subject`, `body`, `json_schema`, `model`) drafts on unsaved content over the current
+version, validated by `MessageTemplate.full_clean` as a save would (an unknown key is refused too); no version and no
+message is created. It answers `{subject, body_text, rendered_prompt, model, usage, cost}`: `cost` is the toolbox
+completion's cost (a decimal string, also in `usage.cost`), null for a static template or when the toolbox reports
+none. A render error names the missing placeholders. Callers pass the real draft context (leads builds the same
+context its `communicate()` call gets), so a research template with `{attr[...]}` renders as it will in a draft.
+
+**Results per template version.** `results_service.summarize(messages, *, date_from=None, date_to=None)` is a public
+service for other modules: it takes any queryset of messages (a channel's, one template's, the drafts of one A/B arm)
+and returns one `VersionResult` per template version (`template_id`, `template_key`, `language`, `audience`,
+`version_id`, `version_number`, `counts`); `results_service.total(results)` adds the rows up. Only outbound messages
+rendered from a template count; hand-written ones (`composed`) are left out, follow-ups count under the template of
+their step. `counts`: `sent` (delivered: `sent`, `would_send`, and a hard bounce, which was delivered first),
+`replied` (sent messages with a human reply) and `reply_rate` (replied / sent, percent), `replies` (human replies —
+`reply` and `suspected_optout` — by `Reply.intent`, `unclassified` without one), `rejected` and `reject_reasons`
+(drafts a reviewer rejected or skipped, grouped by reason; a draft withdrawn because nobody may mail the recipient
+has no reviewer and is not counted), `bounces` (hard) and `optouts` (suspected opt-out replies; an unsubscribe link
+is per address, not per message, and is not counted). A reply matched by its sender only (no message) is not
+attributed. `date_from` / `date_to` are inclusive days in the time zone given as `zone` — the admin views pass the
+channel's (without one the server's `TIME_ZONE`): sent, replies, bounces and opt-outs
+follow the send day of the message (a reply in January to a December mail counts in December), `rejected` the review
+day. Three queries whatever the size. Admin API: `templates/<id>/results/` and `results/`.
+
 `audience` narrows a template to one audience of the caller — an opaque upper-case code communicator never
 interprets (leads passes the lead type). Blank serves every audience. Unique `(channel, key, language, audience)`.
 
@@ -165,9 +190,10 @@ templates work as before. A due AI follow-up keeps its step and due date and is 
 | accept | preflight first (refused with `ReviewError` on a problem), then `approved`, reviewer + time, `scheduled_at` = next policy slot (empty without a policy), `message_approved` (C-07) |
 | rewrite (notes) | AI drafts only: new version with the notes appended to the user prompt, previous → `superseded`; a toolbox failure creates a `failed` version and keeps the reviewed one in the queue; automated rewrites capped by `COMMUNICATOR_AUTOMATED_REWRITE_LIMIT`, failures count (C-08) |
 | edit | new version `edited_by_human`, previous → `superseded`, no toolbox call (C-09) |
-| skip | `rejected` with a reason; a rejected follow-up re-arms its sequence; on the timeline at the moment of the skip, with the reviewer and the reason |
+| skip (reason, note) | `rejected` with a reason code (`RejectReason`: off_tone, wrong_facts, wrong_person, not_a_fit, duplicate, other — `other` needs a note) in `reject_reason` and the note in `review_notes`; `message_skipped` carries both; a rejected follow-up re-arms its sequence; on the timeline at the moment of the skip, with the reviewer and the reason |
 | withdraw (channel, email, reason) | every draft to the address waiting for review → `rejected` with the reason and no reviewer, stamped `reviewed_at`; no sequence re-armed. A confirmed opt-out calls it ("the recipient opted out"); so does the owner of a subject that may no longer mail a recipient |
-| skip company | skip + `company_skipped(subject_ref)` for the caller to stop the whole subject |
+| skip company | skip + `company_skipped(subject_ref, reason, note)` for the caller to stop the whole subject |
+| escalate (target, note) | the draft stays `review_required`; an `Escalation` row (by, to, note, time) and `Message.escalation` points at it: the draft leaves every review queue but the target's and the target is notified. Again = re-target |
 
 **Preflight.** `preflight_service.problem(message) -> (failure_code, detail) | None` runs at accept and again in the
 delivery, before the claim. Today it checks the legal footer: required when the message's template requires one —
@@ -187,6 +213,52 @@ approves or rejects up to `COMMUNICATOR_BULK_APPROVAL_MAX` (100) ids at once thr
 `skip`, each id on its own — a refused or vanished id lands in `failed` and never blocks the others. Every bulk call
 writes a `BulkApprovalLog` (user, action, reason, ids, done, failed) — unless it changed and refused nothing.
 
+**Daily quota of automated first drafts** (S14). `Channel.draft_quota_percent` (default 125, 0–500; 0 = none) sets
+how many automated first drafts a day the drafting caller may write: `floor(cap × percent / 100)`, where `cap` is
+today's sending cap — the policy's `daily_cap`, lowered to the sum of today's `effective_cap` of the mailboxes that
+can send now (`send_hold` None: not paused, disabled or needing a login) when such a default mailbox exists and every
+such mailbox has a cap (then every new thread sends from a capped mailbox); 0 without a send policy (nothing would be sent). On a channel-local day that is
+not an open sending day (`policy_service.is_business_day`: a closed period, and with `business_days_only` a weekend or
+a holiday of the channel country) the quota is 0 and `open_day` false, so drafts do not pile up in review while
+nothing leaves; `cap` still reports the day's sending cap. An automated first draft is an outbound message its caller marked `automated`
+(`communicate(automated=True)`: leads passes it for rule and rotation drafts, never for a person's draft from a
+template), version 1, without `sequence_step` and not `suppressed`, created on the channel-local day of the channel
+clock (failed drafts count: the toolbox was asked). `created_at` is wall clock; the day's bounds move by the channel
+clock's offset (`clock_service.offset_for`, zero outside a development clock override), so a moved test clock counts
+the drafts written while it stands there. `draft_quota_service.remaining_today(channel_idx) -> int` and `quota_status(channel_idx) ->
+{cap, open_day, percent, quota, used, remaining}` are public for other modules; leads asks before each rule draft and keeps
+the rest waiting. Communicator itself never refuses a draft over the quota: hand-written mail, follow-ups and
+`communicate()` calls of other callers are not limited.
+
+**Review activity per person and day** (F13). `review_stats_service.per_person_day(channel_idx, date_from, date_to)
+-> dict[(user_id, date), {accepted, edited, rejected, escalated}]`, days inclusive and read in the channel timezone,
+four aggregate queries. `accepted` = drafts whose `reviewed_at` is on the day, `reviewed_by` the person, status not
+`rejected`; `edited` = versions the person wrote in review (`edited_by_human`, `created_by`) created that day;
+`rejected` = drafts rejected by the person that day (skip, skip company, bulk; a withdrawal has no reviewer and does
+not count); `escalated` = `Escalation` rows by the person that day. Hand-written (`composed`) messages never count.
+A message keeps only its last review, so the counts read the current state; an edited version later accepted by the
+same person counts once in each column.
+
+**Escalation.** A reviewer who doubts a draft hands it to another person with a note (`escalation_service.escalate`):
+to a named user, or to the channel's default `Channel.escalation_target`. A target is an active staff person (not an
+access application's service user) who may act on the review queue — with django_access enforcing, holding
+`communicator.review:write`, the permission of the review actions. The escalation is a row (`Escalation`: message,
+escalated by, escalated to, note, created at) that is never changed; `Message.escalation` is the open one. The review
+list, `review/next/` and the approval inbox leave escalated drafts out by default (`escalated=none`); `escalated=me`
+is the target's queue, `only` and `all` the overview; the filter applies to drafts in review only (a failed or
+superseded version inherits the link and is listed by its status as any other). An escalation whose target was
+deleted, deactivated or may no longer review is orphaned: its draft counts as not escalated (`escalation_service.
+live_target_ids`), so it is back in the default queue and in bulk, and the channel default is reported as null.
+The target accepts, edits, rewrites or rejects as usual: accept and reject (`message_service.transition` to
+`approved` / `rejected`, so bulk and withdraw too) clear `Message.escalation`, an edit or rewrite carries it to the new
+version. Any reviewer may still accept or reject an escalated draft one by one; bulk refuses it (`escalated`) unless
+the caller is its target. The target gets one personal notification per escalation through django_notifications
+(`recipient_user_id`, role `communicator_review`, `subject_ref` `communicator.Message:<id>`, severity `medium`) on
+commit; its title holds the draft id, the template key and the escalation id and no personal data, its body is empty
+(notifications has no erase path; the note is read on the draft). A missing notifications channel loses it with an
+ERROR log, never the escalation. The thread timeline lists every escalation (`kind=escalation`, `direction` `""`):
+the journal.
+
 ## Sending
 
 One path: beat `send_due` → `send_service.run_send_due` → `delivery_service.deliver`. Only channels
@@ -195,8 +267,22 @@ with a `SendPolicy` are visited.
 **Due** = outbound `approved`/`scheduled` with `scheduled_at` empty or reached on the channel clock.
 "Send now" only moves `scheduled_at` to now; mode, policy and cap still apply (C-31).
 
-**Policy** (`SendPolicy` + `SendWindow`, in the channel timezone): business days only (weekends and
-`holidays` of the channel country), hour windows (start inclusive, end exclusive), a daily cap in
+**Forced send** (S13). One queue and the caps hold for all mail; the single exception is a hand-written message
+(`composed`) forced by its author — anyone else needs `communicator.settings:write` (with django_access enforcing;
+otherwise a superuser) — (`send_service.force_send(message, *, user)`, `send-now/` with `force: true`). A soft-bounced
+message whose retry is still ahead cannot be forced (`RetryWaitError`). Forcing stamps
+`forced_at` (channel clock) and `forced_by` are stamped, `scheduled_at` moves to now, and the next run delivers it
+regardless of the window, closed days, `business_days_only`, the run budget (spread) and the daily caps of channel and
+mailbox (warm-up included). Its place is still reserved — without a cap — so it counts in `sent_today` and the
+mailbox's day and leaves that much less for the queue. It never uses up the run's budget. Mode (dry_run / sandbox /
+the live gate), the mailbox hold (paused, disabled, needs login), suppression, preflight and send-once apply as to any
+message. An automated draft, accepted or not, cannot be forced (`ForceNotAllowedError`). The thread timeline shows
+it as an entry `kind=forced` (who, when). Rejected alternative: hand-written mail always bypassing the queue — it
+would hide a mailbox's real daily volume during warm-up.
+
+**Policy** (`SendPolicy` + `SendWindow` + `ClosedPeriod`, in the channel timezone): open days only — never a day of
+a closed period (`start_date`–`end_date`, both inclusive, a holiday break), and with `business_days_only` neither
+weekends nor `holidays` of the channel country — hour windows (start inclusive, end exclusive), a daily cap in
 Redis per channel day (C-16, C-17). With `spread` the cap is released as a running quota across the
 day's beat runs: `floor(daily_cap × runs elapsed / runs today) − sent today`. Each delivery reserves
 its place (`INCR`, `DECR` when over) before it is attempted, so overlapping runs cannot exceed the cap.
@@ -256,6 +342,12 @@ another reason (bounce, manual) takes the reason `unsubscribe link` and gets the
 nothing. Our own unsubscribe line quoted back in a reply is ignored by the opt-out phrase match.
 Empty base URL = no headers, no link.
 
+**Provider sending limit.** A refusal naming the sender's daily sending limit (enhanced status `5.4.5`, "daily sending
+limit", Gmail's "Daily user sending limit exceeded") is about the mailbox, not the recipient, whatever its code
+(`delivery_service.is_send_limit`): the message goes back to `scheduled` for 00:00 of the next channel day without an
+attempt counted, nobody is suppressed, and the thread's mailbox is paused (trigger `send_limit`, logged, `high`
+alert; a person resumes it); without a mailbox the channel gets one `SMTP daily sending limit reached` alert a day.
+
 **SMTP errors** (C-19): 5xx → `failed/smtp`; the recipient is suppressed only in `live` and only when
 RCPT was refused (550/551/553/554), followed by `message_bounced(hard=True)`. Sender or data refusals suppress nobody and raise a `high` alert.
 4xx / transport errors → `scheduled` for the next run, `failed/smtp` at `COMMUNICATOR_SMTP_MAX_ATTEMPTS`.
@@ -270,7 +362,12 @@ warning (C-27). Inactive texts are never picked. A text no thread used can be de
 only deactivates it — deleting would cascade away the usage and a thread could get the same text twice.
 Follow-ups ride the same send path, policy and cap (C-28).
 
-The next due date counts from the delivery. Terminal outcomes go through
+The next due date counts `days_after_previous` **open days** of the policy from the delivery
+(`policy_service.add_open_days`, same wall-clock time; calendar days without a policy): a 3-day follow-up after a Friday mail is due on
+Wednesday. A follow-up is created only on an open day: one due in a closed period is created on the first open day
+after it, and the mail itself waits for an open window like any other. Before it is created, the owner of the subject
+is asked (`follow_up_requested`); a veto (a returned reason) creates nothing and stops the sequence (`blocked`); a
+receiver that raises postpones the follow-up to the next tick. Terminal outcomes go through
 `sequence_service.on_follow_up_finished`: delivered → next due date or `finished`
 (`sequence_finished`); failed / suppressed → stopped; rejected / skipped → re-armed from the last
 delivery. A reply stops or pauses the sequence by the plan of its class; a suspected opt-out pauses it.
@@ -411,5 +508,8 @@ All sent on commit (`signals/__init__.py`): `message_approved`, `company_skipped
 an SMTP 5xx recipient refusal or a complaint (`reason="complaint"`), live channels only.
 
 Synchronous, answered by the owner of the thread's `subject_ref`: `draft_retry_requested(message)` (a reason code
-blocks the retry of a failed draft) and `recipient_check(message)` (a readable sentence refuses the recipient at
-approval, in the approval list and at delivery; None accepts).
+blocks the retry of a failed draft), `recipient_check(message)` (a readable sentence refuses the recipient at
+approval, in the approval list and at delivery; None accepts) and `follow_up_requested(thread, step)` (sent with
+`sender=Thread` before a sequence follow-up is created, `send_robust` in a savepoint; only a returned non-empty string
+vetoes it: no follow-up, the sequence stops with reason `blocked`; None or "" allows it; a receiver that raises means
+"not now": logged, nothing changes, the next tick asks again).

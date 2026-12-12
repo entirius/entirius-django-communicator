@@ -9,6 +9,7 @@ from django.contrib import admin
 from django_communicator.models import (
     AddressStatus,
     Channel,
+    ClosedPeriod,
     HealthPolicy,
     InboundQuarantine,
     Mailbox,
@@ -96,10 +97,15 @@ class SendWindowInline(admin.TabularInline):
     extra = 0
 
 
+class ClosedPeriodInline(admin.TabularInline):
+    model = ClosedPeriod
+    extra = 0
+
+
 @admin.register(SendPolicy)
 class SendPolicyAdmin(admin.ModelAdmin):
     list_display = ("channel", "business_days_only", "daily_cap", "spread")
-    inlines = [SendWindowInline]
+    inlines = [SendWindowInline, ClosedPeriodInline]
 
 
 class SequenceStepInline(admin.TabularInline):

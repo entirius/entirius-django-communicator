@@ -5,6 +5,8 @@
 from django_communicator.models.address_status import AddressStatus
 from django_communicator.models.bulk_approval_log import BulkApprovalLog
 from django_communicator.models.channel import Channel
+from django_communicator.models.closed_period import ClosedPeriod
+from django_communicator.models.escalation import Escalation
 from django_communicator.models.health import HealthPolicy, MailboxPauseLog
 from django_communicator.models.inbound_quarantine import InboundQuarantine
 from django_communicator.models.mail_footer import MailFooter
@@ -29,6 +31,8 @@ __all__ = [
     "AddressStatus",
     "BulkApprovalLog",
     "Channel",
+    "ClosedPeriod",
+    "Escalation",
     "HealthPolicy",
     "InboundQuarantine",
     "MailFooter",

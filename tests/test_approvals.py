@@ -93,11 +93,11 @@ def test_bulk_approve_handles_each_id_on_its_own_and_logs(drafts, admin_api):
 def test_bulk_reject_with_reason(drafts, admin_api):
     ids = [message.pk for message in drafts]
 
-    body = admin_api.post(URL + "bulk/", {"action": "reject", "ids": ids, "reason": "off"}, format="json").json()
+    body = admin_api.post(URL + "bulk/", {"action": "reject", "ids": ids, "reason": "off_tone"}, format="json").json()
 
     assert body["done"] == ids and body["failed"] == {}
     assert set(Message.objects.filter(pk__in=ids).values_list("status", flat=True)) == {MessageStatus.REJECTED}
-    assert BulkApprovalLog.objects.get().reason == "off"
+    assert BulkApprovalLog.objects.get().reason == "off_tone"
 
 
 def test_bulk_over_the_limit_is_400_and_changes_nothing(drafts, admin_api):

@@ -76,8 +76,9 @@ paths:
     patch:
       operationId: api_communicator_v2_admin_channel_partial_update
       description: 'live and live_enabled are set in Django admin only: `mode=live` or any `live_enabled` answers 400. sandbox
-        without a mailbox answers 409 (C-30).'
-      summary: Change mode or sandbox mailbox
+        without a mailbox answers 409 (C-30). `escalation_target_id` must be a staff user who may review (400 otherwise);
+        null clears it. `draft_quota_percent` 0-500 sets the daily quota of automated first drafts (`drafts/quota/`).'
+      summary: Change mode, sandbox mailbox or default escalation target
       parameters:
       - in: path
         name: channel_idx
@@ -168,6 +169,41 @@ paths:
         '403':
           description: No response body
         '404':
+          description: No response body
+  /api/communicator/v2/admin/{channel_idx}/drafts/quota/:
+    get:
+      operationId: api_communicator_v2_admin_drafts_quota_retrieve
+      description: quota = floor(cap × percent / 100) on an open sending day, 0 when `open_day` is false (weekend or holiday
+        with business_days_only, closed period, no send policy); used counts today's automated first drafts (outbound, version
+        1, not hand-written, not a follow-up, not a referral request, not suppressed) on the channel-local day. The caller
+        that writes drafts (leads) stops at remaining 0; hand-written mail and follow-ups never count.
+      summary: Daily quota of automated first drafts
+      parameters:
+      - in: path
+        name: channel_idx
+        schema:
+          type: string
+        required: true
+      tags:
+      - Communicator Review
+      security:
+      - jwtAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DraftQuotaResponse'
+          description: ''
+        '400':
+          description: No response body
+        '401':
+          description: No response body
+        '403':
+          description: No response body
+        '404':
+          description: No response body
+        '409':
           description: No response body
   /api/communicator/v2/admin/{channel_idx}/footers/:
     get:
@@ -576,10 +612,10 @@ paths:
           description: No response body
     patch:
       operationId: api_communicator_v2_admin_mailboxes_partial_update
-      description: Only the fields sent change; an omitted or null password keeps the stored one. A changed host, port,
-        user or security mode of a side with a stored password needs that side's password in the same request (else 400
-        on the password field, nothing saved). A new IMAP host, user or folder restarts the poll cursor; a new SMTP password
-        clears `needs_login`.
+      description: Only the fields sent change; an omitted or null password keeps the stored one. A changed host, port, user
+        or security mode of a side with a stored password needs that side's password in the same request (else 400 on the
+        password field, nothing saved). A new IMAP host, user or folder restarts the poll cursor; a new SMTP password clears
+        `needs_login`.
       summary: Change a mailbox
       parameters:
       - in: path
@@ -848,7 +884,13 @@ paths:
   /api/communicator/v2/admin/{channel_idx}/messages/{id}/send-now/:
     post:
       operationId: api_communicator_v2_admin_messages_send_now_create
-      description: Sets scheduled_at to the channel clock only; the next beat run still applies mode, policy and cap.
+      description: 'Without a body or with `force: false`: sets scheduled_at to the channel clock only; the next beat run
+        still applies mode, policy and cap. `force: true` (hand-written messages only and only by their author or a holder
+        of communicator.settings:write, else 409 `force_not_allowed`; 409 `retry_wait` while a soft-bounce retry is pending):
+        the message leaves in the next run past the sending window, closed days and the daily caps of channel and mailbox,
+        still counts in the day''s total and is stamped `forced_at` / `forced_by_id` (a `forced` entry in the thread timeline).
+        Mode, mailbox hold, suppression and preflight still apply. 409 `not_waiting` when the message does not wait to be
+        sent.'
       summary: Send now
       parameters:
       - in: path
@@ -863,6 +905,17 @@ paths:
         required: true
       tags:
       - Communicator Sending
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SendNowRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/SendNowRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/SendNowRequest'
       security:
       - jwtAuth: []
       responses:
@@ -978,6 +1031,197 @@ paths:
               schema:
                 $ref: '#/components/schemas/PolicyResponse'
           description: ''
+        '400':
+          description: No response body
+        '401':
+          description: No response body
+        '403':
+          description: No response body
+        '404':
+          description: No response body
+        '409':
+          description: No response body
+  /api/communicator/v2/admin/{channel_idx}/policy/closed-periods/:
+    get:
+      operationId: communicator_closed_periods_list
+      description: By start date. 404 when the channel has no send policy.
+      summary: Closed periods of the send policy
+      parameters:
+      - in: path
+        name: channel_idx
+        schema:
+          type: string
+        required: true
+      tags:
+      - Communicator Sending
+      security:
+      - jwtAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClosedPeriodListResponse'
+          description: ''
+        '400':
+          description: No response body
+        '401':
+          description: No response body
+        '403':
+          description: No response body
+        '404':
+          description: No response body
+        '409':
+          description: No response body
+    post:
+      operationId: api_communicator_v2_admin_policy_closed_periods_create
+      description: 'Days from `start_date` to `end_date` (both inclusive, channel calendar) are closed: nothing is sent (mail
+        waits for the first open day) and no follow-up is created; follow-up delays count open days only.'
+      summary: Add a closed period
+      parameters:
+      - in: path
+        name: channel_idx
+        schema:
+          type: string
+        required: true
+      tags:
+      - Communicator Sending
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClosedPeriodRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/ClosedPeriodRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/ClosedPeriodRequest'
+        required: true
+      security:
+      - jwtAuth: []
+      responses:
+        '201':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClosedPeriodResponse'
+          description: ''
+        '400':
+          description: No response body
+        '401':
+          description: No response body
+        '403':
+          description: No response body
+        '404':
+          description: No response body
+        '409':
+          description: No response body
+  /api/communicator/v2/admin/{channel_idx}/policy/closed-periods/{id}/:
+    get:
+      operationId: api_communicator_v2_admin_policy_closed_periods_retrieve
+      summary: One closed period
+      parameters:
+      - in: path
+        name: channel_idx
+        schema:
+          type: string
+        required: true
+      - in: path
+        name: id
+        schema:
+          type: integer
+        required: true
+      tags:
+      - Communicator Sending
+      security:
+      - jwtAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClosedPeriodResponse'
+          description: ''
+        '400':
+          description: No response body
+        '401':
+          description: No response body
+        '403':
+          description: No response body
+        '404':
+          description: No response body
+        '409':
+          description: No response body
+    put:
+      operationId: api_communicator_v2_admin_policy_closed_periods_update
+      description: Dates and label replaced as a whole.
+      summary: Replace a closed period
+      parameters:
+      - in: path
+        name: channel_idx
+        schema:
+          type: string
+        required: true
+      - in: path
+        name: id
+        schema:
+          type: integer
+        required: true
+      tags:
+      - Communicator Sending
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClosedPeriodRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/ClosedPeriodRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/ClosedPeriodRequest'
+        required: true
+      security:
+      - jwtAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClosedPeriodResponse'
+          description: ''
+        '400':
+          description: No response body
+        '401':
+          description: No response body
+        '403':
+          description: No response body
+        '404':
+          description: No response body
+        '409':
+          description: No response body
+    delete:
+      operationId: api_communicator_v2_admin_policy_closed_periods_destroy
+      summary: Remove a closed period
+      parameters:
+      - in: path
+        name: channel_idx
+        schema:
+          type: string
+        required: true
+      - in: path
+        name: id
+        schema:
+          type: integer
+        required: true
+      tags:
+      - Communicator Sending
+      security:
+      - jwtAuth: []
+      responses:
+        '204':
+          description: No response body
         '400':
           description: No response body
         '401':
@@ -1317,10 +1561,55 @@ paths:
           description: No response body
         '404':
           description: No response body
+  /api/communicator/v2/admin/{channel_idx}/results/:
+    get:
+      operationId: communicator_results_list
+      description: 'Per template version: sent (delivered, by send day), human replies by class and the reply rate (replies
+        dated by the send of the message they answer), drafts rejected or skipped by a reviewer with their reasons (by review
+        day), hard bounces and suspected opt-outs. Hand-written messages are left out; follow-ups count under the template
+        of their step. A version without activity in the range has no row.'
+      summary: Results of every template of the channel per version
+      parameters:
+      - in: path
+        name: channel_idx
+        schema:
+          type: string
+        required: true
+      - in: query
+        name: date_from
+        schema:
+          type: string
+        description: First day, inclusive (YYYY-MM-DD, channel time zone).
+      - in: query
+        name: date_to
+        schema:
+          type: string
+        description: Last day, inclusive (YYYY-MM-DD, channel time zone).
+      tags:
+      - Communicator Templates
+      security:
+      - jwtAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResultsResponse'
+          description: ''
+        '400':
+          description: No response body
+        '401':
+          description: No response body
+        '403':
+          description: No response body
+        '404':
+          description: No response body
   /api/communicator/v2/admin/{channel_idx}/review/:
     get:
       operationId: communicator_review_list
-      description: Oldest first, paginated (`page`, `page_size` ≤ 100). Default status `review_required`.
+      description: 'Oldest first, paginated (`page`, `page_size` ≤ 100). Default status `review_required`. By default a draft
+        somebody escalated is left out: it waits for its target (`escalated=me`). The escalation filter applies to `review_required`
+        only.'
       summary: List messages of the channel by status
       parameters:
       - in: path
@@ -1328,6 +1617,18 @@ paths:
         schema:
           type: string
         required: true
+      - in: query
+        name: escalated
+        schema:
+          type: string
+          enum:
+          - all
+          - me
+          - none
+          - only
+        description: 'none (default): drafts nobody escalated, the review queue (a draft whose target was deleted, deactivated
+          or may no longer review is back here) · only: drafts escalated to a target who may take them · me: drafts escalated
+          to the caller · all: both. Applies to `review_required` only; other statuses list every message.'
       - in: query
         name: page
         schema:
@@ -1462,6 +1763,60 @@ paths:
       - jwtAuth: []
       responses:
         '201':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageDetailResponse'
+          description: ''
+        '400':
+          description: No response body
+        '401':
+          description: No response body
+        '403':
+          description: No response body
+        '404':
+          description: No response body
+        '409':
+          description: No response body
+  /api/communicator/v2/admin/{channel_idx}/review/{id}/escalate/:
+    post:
+      operationId: api_communicator_v2_admin_review_escalate_create
+      description: 'Hands the draft to `to_user_id` (omitted: the channel''s default escalation target) with a note: it leaves
+        the review queue of everyone else (`review/?escalated=me` is the target''s) and the target gets a personal notification
+        (`subject_ref` `communicator.Message:<id>`). Escalating an escalated draft again re-targets it. The target accepts,
+        edits or rejects it as usual; accept and reject close the escalation, an edit keeps it on the new version. 400 `to_user_id`
+        when the target cannot review, is the caller, or no target is named and the channel has no default; 409 when the draft
+        no longer waits for review.'
+      summary: Escalate a draft in review to another reviewer
+      parameters:
+      - in: path
+        name: channel_idx
+        schema:
+          type: string
+        required: true
+      - in: path
+        name: id
+        schema:
+          type: integer
+        required: true
+      tags:
+      - Communicator Review
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EscalateRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/EscalateRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/EscalateRequest'
+        required: true
+      security:
+      - jwtAuth: []
+      responses:
+        '200':
           content:
             application/json:
               schema:
@@ -1625,11 +1980,92 @@ paths:
           description: No response body
         '409':
           description: No response body
+  /api/communicator/v2/admin/{channel_idx}/review/escalation-targets/:
+    get:
+      operationId: api_communicator_v2_admin_review_escalation_targets_retrieve
+      description: 'Active staff who may act on the review queue (with django_access enforcing: `communicator.review:write`),
+        by name, at most 50; `default_id` is the channel''s default target, null when none is set or that person can no longer
+        take escalated drafts.'
+      summary: People a draft can be escalated to
+      parameters:
+      - in: path
+        name: channel_idx
+        schema:
+          type: string
+        required: true
+      - in: query
+        name: search
+        schema:
+          type: string
+        description: Part of the username, first or last name.
+      tags:
+      - Communicator Review
+      security:
+      - jwtAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EscalationTargetListResponse'
+          description: ''
+        '400':
+          description: No response body
+        '401':
+          description: No response body
+        '403':
+          description: No response body
+        '404':
+          description: No response body
   /api/communicator/v2/admin/{channel_idx}/review/next/:
     get:
       operationId: api_communicator_v2_admin_review_next_retrieve
-      description: With thread, template version and the caller's context; 404 when the queue is empty.
+      description: With thread, template version and the caller's context; 404 when the queue is empty. Escalated drafts are
+        left out unless `escalated` asks for them.
       summary: Oldest message waiting for review
+      parameters:
+      - in: path
+        name: channel_idx
+        schema:
+          type: string
+        required: true
+      - in: query
+        name: escalated
+        schema:
+          type: string
+          enum:
+          - all
+          - me
+          - none
+          - only
+        description: 'none (default): drafts nobody escalated, the review queue (a draft whose target was deleted, deactivated
+          or may no longer review is back here) · only: drafts escalated to a target who may take them · me: drafts escalated
+          to the caller · all: both. Applies to `review_required` only; other statuses list every message.'
+      tags:
+      - Communicator Review
+      security:
+      - jwtAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageDetailResponse'
+          description: ''
+        '400':
+          description: No response body
+        '401':
+          description: No response body
+        '403':
+          description: No response body
+        '404':
+          description: No response body
+  /api/communicator/v2/admin/{channel_idx}/review/reject-reasons/:
+    get:
+      operationId: api_communicator_v2_admin_review_reject_reasons_retrieve
+      description: 'The pick list of `skip/`, `skip-company/` and bulk reject, in display order; `requires_note`: the reason
+        needs a `note`.'
+      summary: Reasons a draft can be rejected with
       parameters:
       - in: path
         name: channel_idx
@@ -1645,7 +2081,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/MessageDetailResponse'
+                $ref: '#/components/schemas/RejectReasonListResponse'
           description: ''
         '400':
           description: No response body
@@ -2267,11 +2703,61 @@ paths:
           description: No response body
         '404':
           description: No response body
+  /api/communicator/v2/admin/{channel_idx}/templates/{id}/results/:
+    get:
+      operationId: api_communicator_v2_admin_templates_results_retrieve
+      description: 'Per template version: sent (delivered, by send day), human replies by class and the reply rate (replies
+        dated by the send of the message they answer), drafts rejected or skipped by a reviewer with their reasons (by review
+        day), hard bounces and suspected opt-outs. Hand-written messages are left out; follow-ups count under the template
+        of their step. A version without activity in the range has no row.'
+      summary: Results of one template per version
+      parameters:
+      - in: path
+        name: channel_idx
+        schema:
+          type: string
+        required: true
+      - in: query
+        name: date_from
+        schema:
+          type: string
+        description: First day, inclusive (YYYY-MM-DD, channel time zone).
+      - in: query
+        name: date_to
+        schema:
+          type: string
+        description: Last day, inclusive (YYYY-MM-DD, channel time zone).
+      - in: path
+        name: id
+        schema:
+          type: integer
+        required: true
+      tags:
+      - Communicator Templates
+      security:
+      - jwtAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResultsResponse'
+          description: ''
+        '400':
+          description: No response body
+        '401':
+          description: No response body
+        '403':
+          description: No response body
+        '404':
+          description: No response body
   /api/communicator/v2/admin/{channel_idx}/templates/{id}/test-generate/:
     post:
       operationId: api_communicator_v2_admin_templates_test_generate_create
-      description: Static templates only render; ai_prompt templates call the toolbox (tag `communicator.test_generate`).
-        Toolbox errors keep their v2 status and code.
+      description: 'Static templates only render; ai_prompt templates call the toolbox (tag `communicator.test_generate`).
+        `version` drafts on unsaved content (subject, body, json_schema, model over the current version) validated as saving
+        would; nothing is saved either way. 400: `version.<field>` for content saving would refuse, `context` naming the missing
+        placeholders. Toolbox errors keep their v2 status and code.'
       summary: Draft with a sample context without saving
       parameters:
       - in: path
@@ -2495,13 +2981,26 @@ paths:
         disabled or needs a login, or a recipient who may not be mailed (opted out, on the do-not-contact list, an invalid
         address, or refused by the owner of the thread''s subject). `mailbox_id` of a row points into `counts.mailboxes`:
         address, owner and `hold` of every mailbox of the set the other filters leave, whatever `mailbox` is (a mailbox filter
-        can list all of them).'
+        can list all of them). A draft somebody escalated is left out by default (`escalated`); `escalation` of a row is its
+        open escalation.'
       summary: Every outbound draft waiting for approval, all channels
       parameters:
       - in: query
         name: channel
         schema:
           type: string
+      - in: query
+        name: escalated
+        schema:
+          type: string
+          enum:
+          - all
+          - me
+          - none
+          - only
+        description: 'none (default): drafts nobody escalated, the review queue (a draft whose target was deleted, deactivated
+          or may no longer review is back here) · only: drafts escalated to a target who may take them · me: drafts escalated
+          to the caller · all: both. Applies to `review_required` only; other statuses list every message.'
       - in: query
         name: mailbox
         schema:
@@ -2761,7 +3260,7 @@ components:
             type: integer
           description: Matching drafts per channel idx.
           examples:
-          - default-europe: 3
+          - example-store: 3
           title: By Channel
           type: object
         by_mailbox:
@@ -2774,8 +3273,8 @@ components:
           title: By Mailbox
           type: object
         mailboxes:
-          description: 'The mailboxes of the drafts the other filters leave (every key of `by_mailbox` but none, whatever `mailbox`
-            is), by address: what a mailbox filter shows.'
+          description: 'The mailboxes of the drafts the other filters leave (every key of `by_mailbox` but none, whatever
+            `mailbox` is), by address: what a mailbox filter shows.'
           examples:
           - []
           items:
@@ -2879,7 +3378,7 @@ components:
         channel:
           description: Channel idx.
           examples:
-          - default-europe
+          - example-store
           title: Channel
           type: string
         thread_id:
@@ -2957,6 +3456,13 @@ components:
           examples:
           - 2
           title: Mailbox Id
+        escalation:
+          anyOf:
+          - $ref: '#/components/schemas/EscalationResponse'
+          - type: 'null'
+          description: The open escalation of the draft; null when nobody escalated it.
+          examples:
+          - null
       required:
       - id
       - channel
@@ -2972,6 +3478,7 @@ components:
       - age_hours
       - blocker
       - mailbox_id
+      - escalation
       title: ApprovalRowResponse
       type: object
     BulkApprovalLogListResponse:
@@ -3086,7 +3593,25 @@ components:
       type: object
     BulkApprovalRequest:
       additionalProperties: false
+      description: 'reject: `reason` and `note` as on `skip/` (logged with the batch).'
       properties:
+        reason:
+          default: ''
+          description: 'A code of `GET review/reject-reasons/` (off_tone, wrong_facts, wrong_person, not_a_fit, duplicate,
+            other); empty = none. Deprecated: free text is stored as reason `other` with the text as note.'
+          examples:
+          - not_a_fit
+          maxLength: 255
+          title: Reason
+          type: string
+        note:
+          default: ''
+          description: Optional words of the reviewer; required with reason `other`.
+          examples:
+          - ''
+          maxLength: 1000
+          title: Note
+          type: string
         action:
           allOf:
           - $ref: '#/components/schemas/BulkApprovalRequestActionEnum'
@@ -3104,14 +3629,6 @@ components:
           minItems: 1
           title: Ids
           type: array
-        reason:
-          default: ''
-          description: Rejection reason, logged.
-          examples:
-          - ''
-          maxLength: 255
-          title: Reason
-          type: string
       required:
       - action
       - ids
@@ -3164,7 +3681,7 @@ components:
         idx:
           description: Channel idx.
           examples:
-          - default-europe
+          - example-store
           title: Idx
           type: string
         label:
@@ -3203,6 +3720,26 @@ components:
           - PL
           title: Country
           type: string
+        escalation_target_id:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: Default person reviewers escalate drafts to; null when none.
+          examples:
+          - 7
+          title: Escalation Target Id
+        escalation_target:
+          description: Display name of the default target; empty when none.
+          examples:
+          - ''
+          title: Escalation Target
+          type: string
+        draft_quota_percent:
+          description: Automated first drafts a day in percent of the daily sending cap; 0 = none.
+          examples:
+          - 125
+          title: Draft Quota Percent
+          type: integer
       required:
       - idx
       - label
@@ -3211,6 +3748,9 @@ components:
       - live_enabled
       - timezone
       - country
+      - escalation_target_id
+      - escalation_target
+      - draft_quota_percent
       title: ChannelConfigResponse
       type: object
     ChannelHealthResponse:
@@ -3229,6 +3769,86 @@ components:
       - live
       title: ChannelMode
       type: string
+    ClosedPeriodListResponse:
+      properties:
+        results:
+          description: Closed periods by start date.
+          examples:
+          - []
+          items:
+            $ref: '#/components/schemas/ClosedPeriodResponse'
+          title: Results
+          type: array
+      required:
+      - results
+      title: ClosedPeriodListResponse
+      type: object
+    ClosedPeriodRequest:
+      additionalProperties: false
+      properties:
+        start_date:
+          description: First closed day (inclusive), channel calendar.
+          examples:
+          - '2026-12-20'
+          format: date
+          title: Start Date
+          type: string
+        end_date:
+          description: Last closed day (inclusive); may equal start_date.
+          examples:
+          - '2027-01-06'
+          format: date
+          title: End Date
+          type: string
+        label:
+          description: What the break is.
+          examples:
+          - Christmas break
+          maxLength: 128
+          minLength: 1
+          title: Label
+          type: string
+      required:
+      - start_date
+      - end_date
+      - label
+      title: ClosedPeriodRequest
+      type: object
+    ClosedPeriodResponse:
+      properties:
+        id:
+          description: Closed period id.
+          examples:
+          - 1
+          title: Id
+          type: integer
+        start_date:
+          description: First closed day (inclusive).
+          examples:
+          - '2026-12-20'
+          format: date
+          title: Start Date
+          type: string
+        end_date:
+          description: Last closed day (inclusive).
+          examples:
+          - '2027-01-06'
+          format: date
+          title: End Date
+          type: string
+        label:
+          description: What the break is.
+          examples:
+          - Christmas break
+          title: Label
+          type: string
+      required:
+      - id
+      - start_date
+      - end_date
+      - label
+      title: ClosedPeriodResponse
+      type: object
     ConversationCountsResponse:
       properties:
         all:
@@ -3488,18 +4108,79 @@ components:
           type: string
         usage:
           additionalProperties: true
-          description: Usage of the call.
+          description: Usage of the call as the toolbox reports it (input_tokens, output_tokens, cost); {} for static.
           examples:
-          - {}
+          - cost: '0.000220'
+            input_tokens: 120
+            output_tokens: 80
           title: Usage
           type: object
+        cost:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: Cost of the call as the toolbox reports it (decimal string, toolbox currency); null for a static template
+            or when the toolbox reports none.
+          examples:
+          - '0.000220'
+          title: Cost
       required:
       - subject
       - body_text
       - rendered_prompt
       - model
       - usage
+      - cost
       title: DraftPreviewResponse
+      type: object
+    DraftQuotaResponse:
+      properties:
+        cap:
+          description: 'Today''s sending cap: the send policy''s daily cap, lowered to the sum of today''s mailbox caps (warm-up
+            included) when every new thread sends from a capped mailbox; 0 without a send policy.'
+          examples:
+          - 40
+          title: Cap
+          type: integer
+        open_day:
+          description: 'Today (channel-local) is an open sending day: not in a closed period and, with business_days_only,
+            not a weekend or a holiday of the channel country. false (also without a send policy) = quota 0.'
+          examples:
+          - true
+          title: Open Day
+          type: boolean
+        percent:
+          description: The channel's draft_quota_percent.
+          examples:
+          - 125
+          title: Percent
+          type: integer
+        quota:
+          description: 'floor(cap × percent / 100) on an open day, else 0: automated first drafts allowed today.'
+          examples:
+          - 50
+          title: Quota
+          type: integer
+        used:
+          description: Automated first drafts created today (channel-local day).
+          examples:
+          - 12
+          title: Used
+          type: integer
+        remaining:
+          description: max(quota − used, 0).
+          examples:
+          - 38
+          title: Remaining
+          type: integer
+      required:
+      - cap
+      - open_day
+      - percent
+      - quota
+      - used
+      - remaining
+      title: DraftQuotaResponse
       type: object
     EditRequest:
       additionalProperties: false
@@ -3523,6 +4204,139 @@ components:
       - subject
       - body_text
       title: EditRequest
+      type: object
+    EscalateRequest:
+      additionalProperties: false
+      properties:
+        to_user_id:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          default: null
+          description: 'Who takes the draft: a staff user who may review; omitted or null = the channel''s default escalation
+            target.'
+          examples:
+          - 7
+          title: To User Id
+        note:
+          description: Why the draft is escalated.
+          examples:
+          - Is this tone right?
+          maxLength: 2000
+          minLength: 1
+          title: Note
+          type: string
+      required:
+      - note
+      title: EscalateRequest
+      type: object
+    EscalationResponse:
+      properties:
+        id:
+          description: Escalation id.
+          examples:
+          - 2
+          title: Id
+          type: integer
+        escalated_by_id:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: Who escalated; null when the account was deleted.
+          examples:
+          - 5
+          title: Escalated By Id
+        escalated_by:
+          description: Display name of who escalated.
+          examples:
+          - Jan Junior
+          title: Escalated By
+          type: string
+        escalated_to_id:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: Who takes the draft.
+          examples:
+          - 7
+          title: Escalated To Id
+        escalated_to:
+          description: Display name of who takes the draft.
+          examples:
+          - Anna Mid
+          title: Escalated To
+          type: string
+        note:
+          description: Why the draft was escalated.
+          examples:
+          - Is this tone right?
+          title: Note
+          type: string
+        created_at:
+          description: When it was escalated.
+          examples:
+          - '2026-12-08T10:00:00Z'
+          format: date-time
+          title: Created At
+          type: string
+      required:
+      - id
+      - escalated_by_id
+      - escalated_by
+      - escalated_to_id
+      - escalated_to
+      - note
+      - created_at
+      title: EscalationResponse
+      type: object
+    EscalationTargetListResponse:
+      properties:
+        results:
+          description: People who may take an escalated draft, by name (at most 50).
+          examples:
+          - []
+          items:
+            $ref: '#/components/schemas/EscalationTargetResponse'
+          title: Results
+          type: array
+        default_id:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: The channel's default escalation target.
+          examples:
+          - 7
+          title: Default Id
+      required:
+      - results
+      - default_id
+      title: EscalationTargetListResponse
+      type: object
+    EscalationTargetResponse:
+      properties:
+        id:
+          description: User id, the `to_user_id` of an escalation.
+          examples:
+          - 7
+          title: Id
+          type: integer
+        username:
+          description: Login.
+          examples:
+          - anna
+          title: Username
+          type: string
+        name:
+          description: Display name.
+          examples:
+          - Anna Mid
+          title: Name
+          type: string
+      required:
+      - id
+      - username
+      - name
+      title: EscalationTargetResponse
       type: object
     FooterListResponse:
       properties:
@@ -4589,6 +5403,20 @@ components:
           - false
           title: Edited By Human
           type: boolean
+        composed:
+          description: 'Written by hand (`compose`): only such a message may be forced out of the queue (send-now `force`).'
+          examples:
+          - false
+          title: Composed
+          type: boolean
+        created_by_id:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: Author of a hand-written message or of an edited version; null for a drafted one.
+          examples:
+          - null
+          title: Created By Id
         referral_request:
           description: The answer to a wrong-person reply asking who the right person is.
           examples:
@@ -4619,13 +5447,13 @@ components:
           - null
           title: Reviewed At
         reject_reason:
-          description: Why rejected.
+          description: 'Why rejected: a code of `review/reject-reasons/` (older rows may hold free text).'
           examples:
-          - ''
+          - not_a_fit
           title: Reject Reason
           type: string
         review_notes:
-          description: Notes that produced this version.
+          description: Notes that produced this version (rewrite); on a rejected draft the reviewer's note.
           examples:
           - ''
           title: Review Notes
@@ -4651,6 +5479,23 @@ components:
           examples:
           - null
           title: Scheduled At
+        forced_at:
+          anyOf:
+          - format: date-time
+            type: string
+          - type: 'null'
+          description: 'Forced out of the queue (channel clock): sent past window, closed days and caps; null = not.'
+          examples:
+          - null
+          title: Forced At
+        forced_by_id:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: Who forced it; null when not forced.
+          examples:
+          - null
+          title: Forced By Id
         sent_at:
           anyOf:
           - format: date-time
@@ -4708,6 +5553,14 @@ components:
           - $ref: '#/components/schemas/TemplateRefResponse'
           - type: 'null'
           description: Template version used; null when none.
+        escalation:
+          anyOf:
+          - $ref: '#/components/schemas/EscalationResponse'
+          - type: 'null'
+          description: The open escalation of a draft in review; null when nobody escalated it or once it was accepted or
+            rejected (the thread timeline keeps every escalation).
+          examples:
+          - null
       required:
       - id
       - status
@@ -4723,6 +5576,8 @@ components:
       - parent_id
       - automated_rewrites
       - edited_by_human
+      - composed
+      - created_by_id
       - referral_request
       - requires_review
       - reviewed_by_id
@@ -4732,6 +5587,8 @@ components:
       - legal_footer
       - footer_html
       - scheduled_at
+      - forced_at
+      - forced_by_id
       - sent_at
       - message_id
       - send_attempts
@@ -4741,6 +5598,7 @@ components:
       - created_at
       - thread
       - template
+      - escalation
       title: MessageDetailResponse
       type: object
     MessageListResponse:
@@ -4967,6 +5825,20 @@ components:
           - false
           title: Edited By Human
           type: boolean
+        composed:
+          description: 'Written by hand (`compose`): only such a message may be forced out of the queue (send-now `force`).'
+          examples:
+          - false
+          title: Composed
+          type: boolean
+        created_by_id:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: Author of a hand-written message or of an edited version; null for a drafted one.
+          examples:
+          - null
+          title: Created By Id
         referral_request:
           description: The answer to a wrong-person reply asking who the right person is.
           examples:
@@ -4997,13 +5869,13 @@ components:
           - null
           title: Reviewed At
         reject_reason:
-          description: Why rejected.
+          description: 'Why rejected: a code of `review/reject-reasons/` (older rows may hold free text).'
           examples:
-          - ''
+          - not_a_fit
           title: Reject Reason
           type: string
         review_notes:
-          description: Notes that produced this version.
+          description: Notes that produced this version (rewrite); on a rejected draft the reviewer's note.
           examples:
           - ''
           title: Review Notes
@@ -5029,6 +5901,23 @@ components:
           examples:
           - null
           title: Scheduled At
+        forced_at:
+          anyOf:
+          - format: date-time
+            type: string
+          - type: 'null'
+          description: 'Forced out of the queue (channel clock): sent past window, closed days and caps; null = not.'
+          examples:
+          - null
+          title: Forced At
+        forced_by_id:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: Who forced it; null when not forced.
+          examples:
+          - null
+          title: Forced By Id
         sent_at:
           anyOf:
           - format: date-time
@@ -5086,6 +5975,14 @@ components:
           - $ref: '#/components/schemas/TemplateRefResponse'
           - type: 'null'
           description: Template version used; null when none.
+        escalation:
+          anyOf:
+          - $ref: '#/components/schemas/EscalationResponse'
+          - type: 'null'
+          description: The open escalation of a draft in review; null when nobody escalated it or once it was accepted or
+            rejected (the thread timeline keeps every escalation).
+          examples:
+          - null
         next_slot:
           anyOf:
           - format: date-time
@@ -5110,6 +6007,8 @@ components:
       - parent_id
       - automated_rewrites
       - edited_by_human
+      - composed
+      - created_by_id
       - referral_request
       - requires_review
       - reviewed_by_id
@@ -5119,6 +6018,8 @@ components:
       - legal_footer
       - footer_html
       - scheduled_at
+      - forced_at
+      - forced_by_id
       - sent_at
       - message_id
       - send_attempts
@@ -5128,6 +6029,7 @@ components:
       - created_at
       - thread
       - template
+      - escalation
       - next_slot
       title: OutboxMessageResponse
       type: object
@@ -5153,6 +6055,27 @@ components:
           examples:
           - sandbox@mail.test
           title: Sandbox Mailbox
+        escalation_target_id:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          default: null
+          description: Default person reviewers escalate drafts to (a staff user who may review); omitted keeps it, null clears
+            it.
+          examples:
+          - 7
+          title: Escalation Target Id
+        draft_quota_percent:
+          anyOf:
+          - maximum: 500
+            minimum: 0
+            type: integer
+          - type: 'null'
+          default: null
+          description: Automated first drafts a day in percent of the daily sending cap; 0 = none. Omitted keeps it.
+          examples:
+          - 125
+          title: Draft Quota Percent
       title: ChannelConfigRequest
       type: object
     PatchedMailboxUpdateRequest:
@@ -5610,6 +6533,15 @@ components:
             $ref: '#/components/schemas/WindowResponse'
           title: Windows
           type: array
+        closed_periods:
+          description: Closed days by start date (`policy/closed-periods/`); nothing is sent and no follow-up is created on
+            them, whatever `business_days_only` says.
+          examples:
+          - []
+          items:
+            $ref: '#/components/schemas/ClosedPeriodResponse'
+          title: Closed Periods
+          type: array
         timezone:
           description: Channel timezone.
           examples:
@@ -5642,11 +6574,52 @@ components:
       - daily_cap
       - spread
       - windows
+      - closed_periods
       - timezone
       - country
       - sent_today
       - next_slot
       title: PolicyResponse
+      type: object
+    RejectReasonListResponse:
+      properties:
+        results:
+          description: In display order.
+          examples:
+          - []
+          items:
+            $ref: '#/components/schemas/RejectReasonResponse'
+          title: Results
+          type: array
+      required:
+      - results
+      title: RejectReasonListResponse
+      type: object
+    RejectReasonResponse:
+      properties:
+        code:
+          description: Sent as `reason`; stored in `reject_reason`.
+          examples:
+          - not_a_fit
+          title: Code
+          type: string
+        label:
+          description: English label (the CMS translates by code).
+          examples:
+          - Not a fit
+          title: Label
+          type: string
+        requires_note:
+          description: The reason needs a `note` (other).
+          examples:
+          - false
+          title: Requires Note
+          type: boolean
+      required:
+      - code
+      - label
+      - requires_note
+      title: RejectReasonResponse
       type: object
     ReplyClassPlanListResponse:
       properties:
@@ -5991,6 +6964,120 @@ components:
       - pause_until_return
       title: ReplySequenceAction
       type: string
+    ResultCountsResponse:
+      properties:
+        sent:
+          description: Delivered messages (sent, would_send, hard bounced), by send day.
+          examples:
+          - 40
+          title: Sent
+          type: integer
+        replied:
+          description: Sent messages with at least one human reply.
+          examples:
+          - 6
+          title: Replied
+          type: integer
+        reply_rate:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: replied / sent in percent; null when nothing was sent.
+          examples:
+          - 15.0
+          title: Reply Rate
+        replies_total:
+          description: Human replies (reply, suspected_optout).
+          examples:
+          - 7
+          title: Replies Total
+          type: integer
+        replies:
+          additionalProperties:
+            type: integer
+          description: Human replies by class (`Reply.intent`); `unclassified` for a reply without a class.
+          examples:
+          - interested: 2
+            not_now: 3
+            unclassified: 2
+          title: Replies
+          type: object
+        rejected:
+          description: Drafts a reviewer rejected or skipped, by review day.
+          examples:
+          - 5
+          title: Rejected
+          type: integer
+        reject_reasons:
+          additionalProperties:
+            type: integer
+          description: Rejected drafts by reason; the key "" is a rejection without a reason.
+          examples:
+          - ? ''
+            : 2
+            Too long: 3
+          title: Reject Reasons
+          type: object
+        bounces:
+          description: Sent messages that hard bounced.
+          examples:
+          - 1
+          title: Bounces
+          type: integer
+        optouts:
+          description: Suspected opt-out replies.
+          examples:
+          - 1
+          title: Optouts
+          type: integer
+      required:
+      - sent
+      - replied
+      - reply_rate
+      - replies_total
+      - replies
+      - rejected
+      - reject_reasons
+      - bounces
+      - optouts
+      title: ResultCountsResponse
+      type: object
+    ResultsResponse:
+      properties:
+        date_from:
+          anyOf:
+          - format: date
+            type: string
+          - type: 'null'
+          description: First day of the range, inclusive.
+          examples:
+          - '2026-12-01'
+          title: Date From
+        date_to:
+          anyOf:
+          - format: date
+            type: string
+          - type: 'null'
+          description: Last day of the range, inclusive.
+          examples:
+          - '2026-12-31'
+          title: Date To
+        results:
+          description: One row per template version with activity in the range, by key, language, audience, number.
+          items:
+            $ref: '#/components/schemas/VersionResultResponse'
+          title: Results
+          type: array
+        total:
+          $ref: '#/components/schemas/ResultCountsResponse'
+          description: Every row added up; the reply rate recomputed.
+      required:
+      - date_from
+      - date_to
+      - results
+      - total
+      title: ResultsResponse
+      type: object
     RewriteRequest:
       additionalProperties: false
       properties:
@@ -6005,6 +7092,19 @@ components:
       required:
       - notes
       title: RewriteRequest
+      type: object
+    SendNowRequest:
+      additionalProperties: false
+      properties:
+        force:
+          default: false
+          description: 'Hand-written messages only: leave in the next send run past the window, closed days and daily caps
+            (still counted). false or omitted: only scheduled_at moves to now.'
+          examples:
+          - true
+          title: Force
+          type: boolean
+      title: SendNowRequest
       type: object
     SequenceListResponse:
       properties:
@@ -6182,7 +7282,8 @@ components:
           title: Number
           type: integer
         days_after_previous:
-          description: Days after the previous delivery.
+          description: Open days of the send policy after the previous delivery (weekends, holidays and closed periods are
+            not counted; calendar days when the channel has no policy).
           examples:
           - 3
           maximum: 365
@@ -6218,7 +7319,7 @@ components:
           title: Number
           type: integer
         days_after_previous:
-          description: Days after the previous delivery.
+          description: Open days of the send policy after the previous delivery.
           examples:
           - 3
           title: Days After Previous
@@ -6241,11 +7342,20 @@ components:
       properties:
         reason:
           default: ''
-          description: Why the message is rejected.
+          description: 'A code of `GET review/reject-reasons/` (off_tone, wrong_facts, wrong_person, not_a_fit, duplicate,
+            other); empty = none. Deprecated: free text is stored as reason `other` with the text as note.'
           examples:
-          - Not a fit
+          - not_a_fit
           maxLength: 255
           title: Reason
+          type: string
+        note:
+          default: ''
+          description: Optional words of the reviewer; required with reason `other`.
+          examples:
+          - ''
+          maxLength: 1000
+          title: Note
           type: string
       title: SkipRequest
       type: object
@@ -6731,6 +7841,19 @@ components:
           - first_name: Jan
           title: Context
           type: object
+        version:
+          anyOf:
+          - $ref: '#/components/schemas/UnsavedVersionRequest'
+          - type: 'null'
+          default: null
+          description: 'Unsaved content to draft on instead of the current version (nothing is saved); omitted: the current
+            version.'
+          examples:
+          - body: 'You write short emails.
+
+              === USER ===
+
+              Write to {first_name}.'
       title: TestGenerateRequest
       type: object
     TextListResponse:
@@ -6883,7 +8006,7 @@ components:
           examples:
           - null
         timeline:
-          description: Messages and replies, oldest first.
+          description: Messages, replies, escalations and forced sends, oldest first.
           examples:
           - []
           items:
@@ -7159,17 +8282,45 @@ components:
           examples:
           - null
           title: Next Slot
+        composed:
+          description: 'Written by hand (`compose`): only such a mail may be forced out of the queue.'
+          examples:
+          - true
+          title: Composed
+          type: boolean
+        created_by_id:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: 'Author of a hand-written mail: forcing is offered to the author (or a holder of communicator.settings:write);
+            null for a drafted one.'
+          examples:
+          - 7
+          title: Created By Id
+        forced_at:
+          anyOf:
+          - format: date-time
+            type: string
+          - type: 'null'
+          description: Forced out of the queue; null when not.
+          examples:
+          - null
+          title: Forced At
       required:
       - id
       - status
       - scheduled_at
       - next_slot
+      - composed
+      - created_by_id
+      - forced_at
       title: ThreadWaitingResponse
       type: object
     TimelineEntryResponse:
       properties:
         kind:
-          description: message or reply.
+          description: message, reply, escalation (a reviewer escalated the draft `message_id`) or forced (a person forced
+            the hand-written message `message_id` out of the queue).
           examples:
           - reply
           title: Kind
@@ -7178,7 +8329,7 @@ components:
           anyOf:
           - type: integer
           - type: 'null'
-          description: Message id; null for a reply.
+          description: Message id (the escalated draft of an escalation); null for a reply.
           examples:
           - null
           title: Message Id
@@ -7204,7 +8355,7 @@ components:
           title: At
           type: string
         direction:
-          description: out or in.
+          description: out or in; empty for an escalation entry.
           examples:
           - in
           title: Direction
@@ -7282,6 +8433,32 @@ components:
           - ''
           title: Reject Reason
           type: string
+        escalated_by:
+          description: 'Entry `escalation`: display name of who escalated the draft `message_id`; empty elsewhere.'
+          examples:
+          - ''
+          title: Escalated By
+          type: string
+        escalated_to:
+          description: 'Entry `escalation`: display name of who took the draft; empty elsewhere.'
+          examples:
+          - ''
+          title: Escalated To
+          type: string
+        escalation_note:
+          description: 'Entry `escalation`: why; empty elsewhere.'
+          examples:
+          - ''
+          title: Escalation Note
+          type: string
+        forced_by:
+          default: ''
+          description: 'Entry `forced`: display name of who forced the hand-written message `message_id` out of the queue
+            (`at` = when); empty elsewhere.'
+          examples:
+          - ''
+          title: Forced By
+          type: string
       required:
       - kind
       - message_id
@@ -7300,7 +8477,98 @@ components:
       - needs_review
       - rejected_by
       - reject_reason
+      - escalated_by
+      - escalated_to
+      - escalation_note
       title: TimelineEntryResponse
+      type: object
+    UnsavedVersionRequest:
+      additionalProperties: false
+      description: Template version content to draft on without saving it; an omitted field keeps the current version's value.
+      properties:
+        subject:
+          anyOf:
+          - maxLength: 255
+            type: string
+          - type: 'null'
+          default: null
+          description: Subject (static) or a label.
+          title: Subject
+        body:
+          anyOf:
+          - minLength: 1
+            type: string
+          - type: 'null'
+          default: null
+          description: Static body, or system prompt + '=== USER ===' line + user prompt.
+          title: Body
+        json_schema:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
+          default: null
+          description: Output schema (ai_prompt); null clears it.
+          title: Json Schema
+        model:
+          anyOf:
+          - maxLength: 128
+            type: string
+          - type: 'null'
+          default: null
+          description: Toolbox model id (ai_prompt).
+          title: Model
+      title: UnsavedVersionRequest
+      type: object
+    VersionResultResponse:
+      properties:
+        template_id:
+          description: Template id.
+          examples:
+          - 1
+          title: Template Id
+          type: integer
+        template_key:
+          description: Template key.
+          examples:
+          - lead.cold.shop
+          title: Template Key
+          type: string
+        language:
+          description: ISO 639-1 code of the template.
+          examples:
+          - pl
+          title: Language
+          type: string
+        audience:
+          description: Audience of the template variant; blank = every audience.
+          examples:
+          - ''
+          title: Audience
+          type: string
+        version_id:
+          description: Template version id.
+          examples:
+          - 4
+          title: Version Id
+          type: integer
+        version_number:
+          description: Version number.
+          examples:
+          - 2
+          title: Version Number
+          type: integer
+        counts:
+          $ref: '#/components/schemas/ResultCountsResponse'
+      required:
+      - template_id
+      - template_key
+      - language
+      - audience
+      - version_id
+      - version_number
+      - counts
+      title: VersionResultResponse
       type: object
     WindowRequest:
       additionalProperties: false

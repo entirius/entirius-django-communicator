@@ -9,13 +9,15 @@ A thread with a mailbox leaves from that mailbox (its From, CC, BCC, signature, 
 before mailboxes existed. Both parts run body → mailbox signature → footer → unsubscribe link.
 """
 
+import logging
 import secrets
+import smtplib
 from email.headerregistry import BaseHeader, HeaderRegistry
 from email.policy import EmailPolicy
 from email.utils import parseaddr
 
 from django.conf import settings
-from django.core.mail import EmailMultiAlternatives
+from django.core.mail import EmailMultiAlternatives, get_connection
 from django.core.mail.backends.base import BaseEmailBackend
 from django.utils.html import escape
 from django_email.domain import EmailDomain
@@ -24,6 +26,8 @@ from django_communicator import settings as communicator_settings
 from django_communicator.enums import ChannelMode, MessageStatus
 from django_communicator.models import Channel, Mailbox, MailFooter, Message, MessageTemplateVersion, Reply, Thread
 from django_communicator.services import footer_service, mailbox_service, unsubscribe_service
+
+logger = logging.getLogger(__name__)
 
 FOOTER_SEPARATOR = "\n\n-- \n"
 
@@ -47,15 +51,17 @@ class UnsubscribeMail(EmailMultiAlternatives):
     """Writes `List-Unsubscribe` unfolded; every other header keeps the default policy. A `compat32` message (Django
     before 6.0) never encodes the URL, so it is left as it is."""
 
-    copies_only = False
-
-    def recipients(self) -> list[str]:
-        """The envelope: the real recipient alone, so a refusal of it is never hidden by an accepted CC; with
-        `copies_only` the CC and BCC addresses, sent in a transaction of their own after the delivery."""
-        return self.copy_recipients() if self.copies_only else list(self.to)
-
-    def copy_recipients(self) -> list[str]:
-        return [*self.cc, *self.bcc]
+    def send(self, fail_silently: bool = False) -> int:
+        """One SMTP transaction for the recipient and the copies. Django's SMTP backend drops the addresses a server
+        refused at RCPT and raises only when all were refused, so a refused recipient next to an accepted copy is
+        raised here as `SMTPRecipientsRefused`; a refused copy is only logged."""
+        refused: dict[str, tuple[int, bytes]] = {}
+        if self.connection is None:  # Django 6.1 has no `EmailMessage.get_connection()`
+            self.connection = get_connection(fail_silently=fail_silently)
+        _record_refusals(self.connection, refused)
+        sent = super().send()  # the connection carries `fail_silently`; 6.1 refuses both at once
+        _raise_refused_recipient(refused, self.to)
+        return sent
 
     def message(self, *args, **kwargs):
         message = super().message(*args, **kwargs)
@@ -70,6 +76,42 @@ class UnsubscribeMail(EmailMultiAlternatives):
         message["List-Unsubscribe"] = str(value)
         message.policy = policy
         return message
+
+
+def _record_refusals(connection, refused: dict) -> None:
+    """Wrap the SMTP `sendmail` of `connection` as soon as it is open; a backend without one is left alone."""
+    if getattr(connection, "connection", None) is not None:
+        connection.connection.sendmail = _recording(connection.connection.sendmail, refused)
+        return
+    if not hasattr(connection, "connection"):
+        return
+    original_open = connection.open
+
+    def open_and_record():
+        opened = original_open()
+        if connection.connection is not None:
+            connection.connection.sendmail = _recording(connection.connection.sendmail, refused)
+        return opened
+
+    connection.open = open_and_record
+
+
+def _recording(sendmail, refused: dict):
+    def send(*args, **kwargs):
+        answer = sendmail(*args, **kwargs) or {}
+        refused.update(answer)
+        return answer
+
+    return send
+
+
+def _raise_refused_recipient(refused: dict, to: list[str]) -> None:
+    recipients = {address.lower() for address in to}
+    hit = {address: answer for address, answer in refused.items() if address.lower() in recipients}
+    if hit:
+        raise smtplib.SMTPRecipientsRefused(hit)
+    if refused:
+        logger.warning("communicator: copy addresses refused: %s", sorted(refused))
 
 
 class SmtpNotConfiguredError(Exception):

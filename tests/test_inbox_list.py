@@ -89,8 +89,8 @@ def test_a_row_carries_subject_last_text_draft_and_waiting_slot(admin_api, inbox
 
 
 def test_the_list_page_costs_a_fixed_number_of_queries(admin_api, inbox, django_assert_max_num_queries):
-    """Measured: 12 for 4 rows — one query per row would make it 16."""
-    with django_assert_max_num_queries(12):
+    """Measured: 13 for 4 rows (one of them the closed periods of the policy) — one query per row would make it 17."""
+    with django_assert_max_num_queries(13):
         assert len(listed(admin_api, "sort=activity")["results"]) == 4
 
 

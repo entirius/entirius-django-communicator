@@ -4,9 +4,11 @@
 
 """Follow-up sequences: start, stop, pause, schedule the next follow-up from the text pool.
 
-`days_after_previous` counts from the delivery of the previous message: the state gets its next due date when a
-message of the thread is delivered, and none while a scheduled follow-up waits. Every terminal outcome of a
-follow-up goes through `on_follow_up_finished`, so no sequence stays running without a next step.
+`days_after_previous` counts open days of the channel's send policy (`policy_service.add_open_days`; calendar days
+when the channel has no policy) from the delivery of the previous message: the state gets its next due date when a
+message of the thread is delivered, and none while a scheduled follow-up waits. A follow-up is created only on an
+open day; on a closed one it waits for the first open day. Every terminal outcome of a follow-up goes through
+`on_follow_up_finished`, so no sequence stays running without a next step.
 """
 
 import logging
@@ -19,8 +21,17 @@ from django.utils import timezone
 from django_utils.toolbox import ToolboxDisabledError
 
 from django_communicator.enums import Direction, MessageStatus, SequenceStopReason, ThreadStatus
-from django_communicator.models import Message, Sequence, TextPool, Thread, ThreadPoolUsage, ThreadSequenceState
-from django_communicator.services import clock_service
+from django_communicator.models import (
+    Channel,
+    Message,
+    Sequence,
+    SequenceStep,
+    TextPool,
+    Thread,
+    ThreadPoolUsage,
+    ThreadSequenceState,
+)
+from django_communicator.services import clock_service, policy_service
 from django_communicator.services.communicate_service import (
     LegalFooterRequiredError,
     RecipientData,
@@ -28,7 +39,7 @@ from django_communicator.services.communicate_service import (
     communicate,
 )
 from django_communicator.services.exceptions import ClientError
-from django_communicator.signals import sequence_finished
+from django_communicator.signals import follow_up_requested, sequence_finished
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +65,7 @@ def start_sequence(thread: Thread, sequence: Sequence) -> ThreadSequenceState:
     if sequence.channel_id != thread.channel_id or first is None:
         raise SequenceError(f"sequence {sequence.key} cannot run in thread {thread.pk}")
     last = _last_delivered(thread)
-    due = last.sent_at + timedelta(days=first.days_after_previous) if last else None
+    due = due_after(thread.channel, last.sent_at, first.days_after_previous) if last else None
     fields = {"sequence": sequence, "step": 0, "next_due_at": due, "stopped_at": None, "stop_reason": ""}
     state, _ = ThreadSequenceState.objects.update_or_create(thread=thread, defaults=fields)
     return state
@@ -133,8 +144,23 @@ def _arm(thread: Thread, base: datetime) -> None:
         stop_sequence(thread, SequenceStopReason.FINISHED)
         transaction.on_commit(lambda: sequence_finished.send(sender=Thread, thread=thread))
         return
-    state.next_due_at = base + timedelta(days=steps[state.step].days_after_previous)
+    state.next_due_at = due_after(thread.channel, base, steps[state.step].days_after_previous)
     state.save(update_fields=["next_due_at", "modified_at"])
+
+
+def due_after(channel: Channel, base: datetime, days: int) -> datetime:
+    """`days` open days of the channel's send policy after `base`; calendar days without a policy, or when the
+    channel's country or timezone is invalid (logged: arming a sequence or rejecting a draft never fails on it)."""
+    try:
+        policy = policy_service.load_policy(channel)
+    except policy_service.ChannelConfigError:
+        logger.warning(
+            "communicator channel %s: invalid country or timezone, follow-ups use calendar days", channel.idx
+        )
+        policy = None
+    if policy is None:
+        return base + timedelta(days=days)
+    return policy_service.add_open_days(policy, base, days)
 
 
 def follow_up_blocker(message: Message) -> str:
@@ -154,7 +180,28 @@ def run_follow_ups(rng: random.Random | None = None) -> int:
     )
     rng = rng or random.Random()  # noqa: S311 — text choice, not security
     due = [state for state in states if state.next_due_at <= clock_service.now_for(state.thread.channel)]
+    open_today: dict[int, bool] = {}
+    due = [state for state in due if _open_today(state.thread.channel, open_today)]
     return sum(1 for state in due if _schedule_logged(state, rng) is not None)
+
+
+def _open_today(channel: Channel, seen: dict[int, bool]) -> bool:
+    """Today is an open day of the channel's send policy (always without a policy); asked once per channel and run.
+    A closed day (a closed period, and with `business_days_only` a weekend or holiday) creates no follow-up."""
+    if channel.pk not in seen:
+        seen[channel.pk] = _is_open_day(channel)
+    return seen[channel.pk]
+
+
+def _is_open_day(channel: Channel) -> bool:
+    try:
+        policy = policy_service.load_policy(channel)
+    except policy_service.ChannelConfigError:
+        logger.warning("communicator follow-ups of channel %s wait: invalid country or timezone", channel.idx)
+        return False
+    if policy is None:
+        return True
+    return policy_service.is_business_day(policy, policy_service.channel_day(policy, clock_service.now_for(channel)))
 
 
 def _schedule_logged(state: ThreadSequenceState, rng: random.Random) -> Message | None:
@@ -169,14 +216,19 @@ def _schedule_logged(state: ThreadSequenceState, rng: random.Random) -> Message 
     except IntegrityError:  # the picked text was deleted meanwhile (deferred FK): all rolled back, next tick retries
         logger.warning("communicator follow-up of thread %s rolled back, retried next tick", state.thread_id)
         return None
+    except Exception:  # one broken thread never stops the run for the others; all rolled back, next tick retries
+        logger.exception("communicator follow-up of thread %s failed, retried next tick", state.thread_id)
+        return None
 
 
 @transaction.atomic
 def schedule_follow_up(state: ThreadSequenceState, rng: random.Random) -> Message | None:
     """The next follow-up; the step advance is a compare-and-set, so a concurrent run creates nothing (None)."""
     steps = list(state.sequence.steps.order_by("number"))
+    if state.step >= len(steps) or not _owner_allows(state.thread, steps[state.step]):
+        return None
     text = pick_text(state, rng)
-    if text is None or state.step >= len(steps) or not _advance(state):
+    if text is None or not _advance(state):
         return None
     thread, step = state.thread, steps[state.step]
     message = communicate(
@@ -194,6 +246,40 @@ def schedule_follow_up(state: ThreadSequenceState, rng: random.Random) -> Messag
     if message.status in _STOP_REASONS:
         on_follow_up_finished(message, message.status)
     return message
+
+
+class _ReceiverFailedError(Exception):
+    pass
+
+
+def _owner_allows(thread: Thread, step: SequenceStep) -> bool:
+    """Asks the owner of the subject (`follow_up_requested`). Only a returned non-empty string vetoes: the sequence
+    stops as `blocked`. A receiver that raises means "not now": its savepoint is rolled back, the error logged, and
+    nothing changes (no follow-up, no stop, no step advance), so the next tick asks again."""
+    try:
+        reason = _ask_owner(thread, step)
+    except _ReceiverFailedError as error:
+        logger.error(
+            "communicator follow-up of thread %s waits: a follow_up_requested receiver failed",
+            thread.pk,
+            exc_info=error.__cause__,
+        )
+        return False
+    if not reason:
+        return True
+    stop_sequence(thread, SequenceStopReason.BLOCKED)
+    logger.info("communicator follow-up of thread %s blocked by its subject: %s", thread.pk, reason)
+    return False
+
+
+def _ask_owner(thread: Thread, step: SequenceStep) -> str:
+    """The first non-empty string a receiver returned; raises `_ReceiverFailedError` (savepoint rolled back) when
+    a receiver raised."""
+    with transaction.atomic():
+        answers = follow_up_requested.send_robust(sender=Thread, thread=thread, step=step)
+        if failed := next((answer for _, answer in answers if isinstance(answer, Exception)), None):
+            raise _ReceiverFailedError() from failed
+    return next((answer for _, answer in answers if isinstance(answer, str) and answer), "")
 
 
 def _advance(state: ThreadSequenceState) -> bool:

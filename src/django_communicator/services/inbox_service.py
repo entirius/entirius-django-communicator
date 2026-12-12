@@ -2,7 +2,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Read side of the inbound flow for the admin API: threads with their timeline, replies."""
+"""Read side of the inbound flow for the admin API: threads with their timeline (escalations included), replies."""
 
 from collections import defaultdict
 from dataclasses import dataclass
@@ -13,8 +13,8 @@ from django.db.models import Count, Exists, OuterRef, Q, QuerySet, Subquery
 from django.db.models.functions import Coalesce, Greatest
 
 from django_communicator.enums import Direction, MessageStatus, ReplyKind, ThreadStatus
-from django_communicator.models import Channel, Message, Reply, SendPolicy, Thread
-from django_communicator.services import mail_builder
+from django_communicator.models import Channel, Escalation, Message, Reply, SendPolicy, Thread
+from django_communicator.services import escalation_service, mail_builder
 from django_communicator.services.send_service import DUE_STATUSES, next_slot_for
 
 TIMELINE_HIDDEN_STATUSES = (MessageStatus.SUPERSEDED,)
@@ -211,6 +211,9 @@ def _waiting(message: Message, policy: SendPolicy | None) -> dict:
         "status": message.status,
         "scheduled_at": message.scheduled_at,
         "next_slot": next_slot_for(message, policy),
+        "composed": message.composed,
+        "created_by_id": message.created_by_id,
+        "forced_at": message.forced_at,
     }
 
 
@@ -219,16 +222,72 @@ def get_thread(channel_idx: str, pk: int) -> Thread:
     return Thread.objects.select_related("sequence_state", "channel", "mailbox").get(channel__idx=channel_idx, pk=pk)
 
 
+_NO_ESCALATION = {"escalated_by": "", "escalated_to": "", "escalation_note": ""}
+
+
 def timeline(thread: Thread) -> list[dict]:
-    """Messages (without superseded versions; a rejected draft with who rejected it and why, dated by its rejection)
-    and replies, oldest first — two queries with the thread's `channel` and `mailbox` loaded (`get_thread`)."""
-    messages = (
-        Message.objects.filter(thread=thread).exclude(status__in=TIMELINE_HIDDEN_STATUSES).select_related("reviewed_by")
+    """Messages (without superseded versions; a rejected draft with who rejected it and why, dated by its rejection),
+    replies, escalations of drafts (who, to whom, why) and forced sends (who, when), oldest first — three queries with
+    the thread's `channel` and `mailbox` loaded (`get_thread`)."""
+    messages = list(
+        Message.objects.filter(thread=thread)
+        .exclude(status__in=TIMELINE_HIDDEN_STATUSES)
+        .select_related("reviewed_by", "forced_by")
     )
     sender = mail_builder.sender_address(thread)
     entries = [_message_entry(message, sender) for message in messages]
+    entries += [_forced_entry(message) for message in messages if message.forced_at is not None]
     entries += [_reply_entry(reply) for reply in Reply.objects.filter(thread=thread)]
+    entries += [_escalation_entry(escalation) for escalation in escalation_service.journal(thread.pk)]
     return sorted(entries, key=lambda entry: entry["at"])
+
+
+_BLANK_TEXT = dict.fromkeys(("status", "subject", "body_text", "from_email", "reply_kind", "intent"), "")
+
+
+def _forced_entry(message: Message) -> dict:
+    """Who forced the hand-written message out of the queue (`send_service.force_send`) and when."""
+    return {
+        **_BLANK_TEXT,
+        **_NO_ESCALATION,
+        "kind": "forced",
+        "message_id": message.pk,
+        "reply_id": None,
+        "composed": message.composed,
+        "at": message.forced_at,
+        "direction": Direction.OUT,
+        "intent_confidence": None,
+        "intent_return_date": None,
+        "needs_review": False,
+        "rejected_by": None,
+        "reject_reason": "",
+        "forced_by": message.forced_by,
+    }
+
+
+def _escalation_entry(escalation: Escalation) -> dict:
+    return {
+        "kind": "escalation",
+        "message_id": escalation.message_id,
+        "reply_id": None,
+        "composed": False,
+        "at": escalation.created_at,
+        "direction": "",
+        "status": "",
+        "subject": "",
+        "body_text": "",
+        "from_email": "",
+        "reply_kind": "",
+        "intent": "",
+        "intent_confidence": None,
+        "intent_return_date": None,
+        "needs_review": False,
+        "rejected_by": None,
+        "reject_reason": "",
+        "escalated_by": escalation.escalated_by,
+        "escalated_to": escalation.escalated_to,
+        "escalation_note": escalation.note,
+    }
 
 
 def _message_entry(message: Message, sender: str) -> dict:
@@ -250,6 +309,7 @@ def _message_entry(message: Message, sender: str) -> dict:
         "intent_return_date": None,
         "needs_review": False,
         **_rejection(message),
+        **_NO_ESCALATION,
     }
 
 
@@ -286,6 +346,7 @@ def _reply_entry(reply: Reply) -> dict:
         "needs_review": reply.needs_review,
         "rejected_by": None,
         "reject_reason": "",
+        **_NO_ESCALATION,
     }
 
 

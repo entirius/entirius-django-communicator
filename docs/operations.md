@@ -205,8 +205,8 @@ Channel: `________` · Date: `________` · Operator: `________` · Sales owner: 
 - [ ] **Unsubscribe.** `COMMUNICATOR_UNSUBSCRIBE_BASE_URL` is the public URL of the service; a sandbox mail
       carries `List-Unsubscribe` and the link, and a POST to that link from outside suppresses the canary address.
 - [ ] **SendPolicy reviewed.** `GET policy/` shows the agreed windows, `daily_cap`, `spread` and
-      `business_days_only`; the channel `timezone` and `country` (holiday calendar) are correct; the sales
-      owner reviewed them.
+      `business_days_only`, and the `closed_periods` (holiday breaks: no mail, no follow-up); the channel
+      `timezone` and `country` (holiday calendar) are correct; the sales owner reviewed them.
 - [ ] **SMTP and sender.** `EMAIL_SMTP_CONFIGURATION_CHANNELS[<idx>]` points at the production mail
       account with the intended `DEFAULT_FROM_EMAIL`; SPF/DKIM/DMARC for that domain pass.
 - [ ] **Mailboxes.** `GET mailboxes/` lists every sending and reply mailbox `active` (`receive_enabled`,

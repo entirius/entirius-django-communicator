@@ -7,7 +7,7 @@
 Under `ENVIRONMENT == "development"` a cache override moves one channel's clock (BDD `test/clock/`).
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
@@ -31,6 +31,13 @@ def now_for(channel: Channel) -> datetime:
     override = cache.get(_key(channel)) if _is_development() else None
     now = datetime.fromisoformat(override) if override else timezone.now()
     return now.astimezone(ZoneInfo(channel.timezone))
+
+
+def offset_for(channel: Channel) -> timedelta:
+    """How far the channel clock stands from the wall clock: zero without an override. Maps a stored wall-clock
+    timestamp (`created_at`) onto the channel clock."""
+    override = cache.get(_key(channel)) if _is_development() else None
+    return datetime.fromisoformat(override) - timezone.now() if override else timedelta(0)
 
 
 def set_override(channel: Channel, at: datetime | None) -> None:

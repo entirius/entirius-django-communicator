@@ -10,7 +10,7 @@ thread stays as it is."""
 from django.db.models import Q, QuerySet
 
 from django_communicator.enums import Direction
-from django_communicator.models import Message, Reply, Thread
+from django_communicator.models import Escalation, Message, Reply, Thread
 from django_communicator.utils.emails import anonymised_address, email_hash, normalize_email
 
 ERASED = "[erased]"
@@ -58,7 +58,9 @@ def anonymise_recipients(thread_ids: list[int], token: str, hashed: str) -> dict
 
 
 def erase_contents(thread_ids: list[int], email: str) -> dict[str, int]:
-    """GDPR erasure on top of the anonymisation: subjects, bodies, footers, prompts and render contexts scrubbed."""
+    """GDPR erasure on top of the anonymisation: subjects, bodies, footers, prompts, render contexts and escalation
+    notes scrubbed."""
+    Escalation.objects.filter(message__thread_id__in=thread_ids).update(note=ERASED)
     messages = outbound_messages(thread_ids).update(
         subject=ERASED,
         body_text=ERASED,

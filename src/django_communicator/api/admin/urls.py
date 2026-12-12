@@ -5,6 +5,7 @@
 
 from django.urls import path
 
+from django_communicator.api.admin.views import draft_quota_views as draft_quota
 from django_communicator.api.admin.views import footer_views as footer
 from django_communicator.api.admin.views import health_views as health
 from django_communicator.api.admin.views import mailbox_views as mailbox
@@ -21,6 +22,12 @@ from django_communicator.api.admin.views._base import is_development
 urlpatterns = [
     path("review/", review.ReviewListView.as_view(), name="admin-communicator-review-list"),
     path("review/next/", review.ReviewNextView.as_view(), name="admin-communicator-review-next"),
+    path("review/reject-reasons/", review.RejectReasonsView.as_view(), name="admin-communicator-review-reject-reasons"),
+    path(
+        "review/escalation-targets/",
+        review.EscalationTargetsView.as_view(),
+        name="admin-communicator-review-escalation-targets",
+    ),
     path("review/<int:pk>/", review.ReviewDetailView.as_view(), name="admin-communicator-review-detail"),
     path("review/<int:pk>/accept/", review.AcceptView.as_view(), name="admin-communicator-review-accept"),
     path("review/<int:pk>/rewrite/", review.RewriteView.as_view(), name="admin-communicator-review-rewrite"),
@@ -29,6 +36,8 @@ urlpatterns = [
     path(
         "review/<int:pk>/skip-company/", review.SkipCompanyView.as_view(), name="admin-communicator-review-skip-company"
     ),
+    path("review/<int:pk>/escalate/", review.EscalateView.as_view(), name="admin-communicator-review-escalate"),
+    path("drafts/quota/", draft_quota.DraftQuotaView.as_view(), name="admin-communicator-draft-quota"),
     path("templates/", template.TemplateListView.as_view(), name="admin-communicator-templates"),
     path("templates/<int:pk>/", template.TemplateDetailView.as_view(), name="admin-communicator-template"),
     path(
@@ -41,12 +50,24 @@ urlpatterns = [
         template.TemplateTestGenerateView.as_view(),
         name="admin-communicator-template-test-generate",
     ),
+    path(
+        "templates/<int:pk>/results/",
+        template.TemplateResultsView.as_view(),
+        name="admin-communicator-template-results",
+    ),
+    path("results/", template.ResultsView.as_view(), name="admin-communicator-results"),
     path("models/", template.ModelListView.as_view(), name="admin-communicator-models"),
     path("suppressions/", suppression.SuppressionListView.as_view(), name="admin-communicator-suppressions"),
     path("suppressions/<int:pk>/", suppression.SuppressionDetailView.as_view(), name="admin-communicator-suppression"),
     path("addresses/status/", suppression.AddressStatusView.as_view(), name="admin-communicator-address-status"),
     path("channel/", sending.ChannelConfigView.as_view(), name="admin-communicator-channel"),
     path("policy/", sending.PolicyView.as_view(), name="admin-communicator-policy"),
+    path("policy/closed-periods/", sending.ClosedPeriodListView.as_view(), name="admin-communicator-closed-periods"),
+    path(
+        "policy/closed-periods/<int:pk>/",
+        sending.ClosedPeriodDetailView.as_view(),
+        name="admin-communicator-closed-period",
+    ),
     path("messages/", sending.OutboxListView.as_view(), name="admin-communicator-messages"),
     path("messages/<int:pk>/send-now/", sending.SendNowView.as_view(), name="admin-communicator-send-now"),
     path("sequences/", sequence.SequenceListView.as_view(), name="admin-communicator-sequences"),

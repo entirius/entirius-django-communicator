@@ -25,6 +25,7 @@ VERSION_INHERITED_FIELDS = (
     "sequence_step",
     "referral_request",
     "in_reply_to",
+    "escalation",
 )
 _REVIEW_STATUSES = frozenset({MessageStatus.APPROVED.value, MessageStatus.REJECTED.value})
 
@@ -48,13 +49,14 @@ def transition(
 ) -> Message:
     """Validate and apply a status change as compare-and-set on the stored status.
 
-    Accept and reject stamp the reviewer, reject also the reason. A row whose status changed since `message`
-    was read is not touched: `InvalidTransitionError`. `fields` are written in the same update.
+    Accept and reject stamp the reviewer, reject also the reason; both close an open escalation (the `Escalation`
+    row stays as history). A row whose status changed since `message` was read is not touched:
+    `InvalidTransitionError`. `fields` are written in the same update.
     """
     ensure_transition(message, new_status)
     changes = {**(fields or {}), "status": new_status, "modified_at": timezone.now()}
     if new_status in _REVIEW_STATUSES:
-        changes.update(reviewed_by=user, reviewed_at=changes["modified_at"])
+        changes.update(reviewed_by=user, reviewed_at=changes["modified_at"], escalation=None)
     if new_status == MessageStatus.REJECTED:
         changes["reject_reason"] = reason
     with transaction.atomic():

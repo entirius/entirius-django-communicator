@@ -11,8 +11,15 @@ from django_utils.toolbox import ToolboxDisabledError, ToolboxError, is_enabled
 from django_communicator import settings as communicator_settings
 from django_communicator.enums import Direction, MessageStatus
 from django_communicator.models import Channel, Message
-from django_communicator.services import drafting_service, message_service, preflight_service, sequence_service
+from django_communicator.services import (
+    drafting_service,
+    escalation_service,
+    message_service,
+    preflight_service,
+    sequence_service,
+)
 from django_communicator.services.drafting_service import DraftOutputError
+from django_communicator.services.escalation_service import EscalatedFilter
 from django_communicator.services.exceptions import ClientError
 from django_communicator.services.send_service import initial_slot
 from django_communicator.signals import company_skipped, message_approved, message_skipped
@@ -28,24 +35,40 @@ class RewriteLimitReachedError(ReviewError):
     pass
 
 
+_RELATED = (
+    "thread__recipient_language",
+    "template_version__template",
+    "escalation__escalated_by",
+    "escalation__escalated_to",
+)
+
+
 def list_messages(channel: Channel, *, status: str = MessageStatus.REVIEW_REQUIRED) -> QuerySet[Message]:
-    """Oldest first, with thread, language and template loaded in the same query."""
+    """Oldest first, with thread, language, template and open escalation loaded in the same query."""
     return (
-        Message.objects.select_related("thread__recipient_language", "template_version__template")
+        Message.objects.select_related(*_RELATED)
         .filter(thread__channel=channel, status=status)
         .order_by("created_at", "pk")
     )
 
 
-def next_for_review(channel: Channel) -> Message | None:
-    return list_messages(channel).first()
+def review_queue(channel: Channel, *, status: str, escalated: EscalatedFilter, user) -> QuerySet[Message]:
+    """`list_messages` narrowed by escalation (`escalation_service.filter_queue`; default `none` hides escalated
+    drafts) — for `review_required` only: a failed or superseded version inherits its draft's escalation link, and
+    only a draft in review is held by an escalation."""
+    rows = list_messages(channel, status=status)
+    if status != MessageStatus.REVIEW_REQUIRED:
+        return rows
+    return escalation_service.filter_queue(rows, escalated, user)
+
+
+def next_for_review(channel: Channel, *, escalated: EscalatedFilter = "none", user=None) -> Message | None:
+    return review_queue(channel, status=MessageStatus.REVIEW_REQUIRED, escalated=escalated, user=user).first()
 
 
 def get_message(channel: Channel, pk: int) -> Message:
     """Raises `Message.DoesNotExist` when the message is not in this channel."""
-    return Message.objects.select_related("thread__recipient_language", "template_version__template").get(
-        thread__channel=channel, pk=pk
-    )
+    return Message.objects.select_related(*_RELATED).get(thread__channel=channel, pk=pk)
 
 
 def accept(message: Message, *, user) -> Message:
@@ -62,14 +85,18 @@ def accept(message: Message, *, user) -> Message:
     return message
 
 
-def skip(message: Message, *, user, reason: str = "") -> Message:
-    """Rejected; a rejected follow-up re-arms its sequence. Signals `message_skipped` once, on commit."""
+def skip(message: Message, *, user, reason: str = "", note: str = "") -> Message:
+    """Rejected with `reason` (a `RejectReason` code, stored in `reject_reason`) and the reviewer's `note` (stored in
+    `review_notes`); a rejected follow-up re-arms its sequence. Signals `message_skipped` once, on commit."""
     subject_ref = message.thread.subject_ref
+    fields = {"review_notes": note} if note else None
     with transaction.atomic():
-        message_service.transition(message, MessageStatus.REJECTED, user=user, reason=reason)
+        message_service.transition(message, MessageStatus.REJECTED, user=user, reason=reason, fields=fields)
         sequence_service.on_follow_up_finished(message, MessageStatus.REJECTED)
         transaction.on_commit(
-            lambda: message_skipped.send(sender=Message, message=message, subject_ref=subject_ref, reason=reason)
+            lambda: message_skipped.send(
+                sender=Message, message=message, subject_ref=subject_ref, reason=reason, note=note
+            )
         )
     return message
 
@@ -92,12 +119,16 @@ def withdraw(channel: Channel, email: str, *, reason: str) -> list[Message]:
     return withdrawn
 
 
-def skip_company(message: Message, *, user, reason: str = "") -> Message:
+def skip_company(message: Message, *, user, reason: str = "", note: str = "") -> Message:
     """Reject and tell the owner of `subject_ref` (this module knows no companies). Signals once, on commit."""
     subject_ref = message.thread.subject_ref
     with transaction.atomic():
-        skip(message, user=user, reason=reason)
-        transaction.on_commit(lambda: company_skipped.send(sender=Message, subject_ref=subject_ref, message=message))
+        skip(message, user=user, reason=reason, note=note)
+        transaction.on_commit(
+            lambda: company_skipped.send(
+                sender=Message, subject_ref=subject_ref, message=message, reason=reason, note=note
+            )
+        )
     return message
 
 

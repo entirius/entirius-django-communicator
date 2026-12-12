@@ -15,7 +15,7 @@ from rest_framework.response import Response
 
 from django_communicator.api.admin.views._base import ERROR_RESPONSES, AdminPagination, AdminView, parse
 from django_communicator.models import Message
-from django_communicator.schemas.requests import ApprovalQuery, BulkApprovalRequest
+from django_communicator.schemas.requests import ESCALATED_HELP, ApprovalQuery, BulkApprovalRequest
 from django_communicator.schemas.responses import (
     ApprovalCountsResponse,
     ApprovalMailboxResponse,
@@ -23,6 +23,7 @@ from django_communicator.schemas.responses import (
     BulkApprovalLogListResponse,
     BulkApprovalLogResponse,
     BulkApprovalResponse,
+    EscalationResponse,
 )
 from django_communicator.schemas.responses import ApprovalListResponse as ListResponse
 from django_communicator.services import approval_service, mailbox_service, preflight_service
@@ -49,6 +50,7 @@ def _row(message: Message, now: datetime) -> dict:
         age_hours=round((now - message.created_at).total_seconds() / 3600, 2),
         blocker=blocker[1] if blocker else None,
         mailbox_id=thread.mailbox_id,
+        escalation=EscalationResponse.of(message.escalation),
     ).model_dump(mode="json")
 
 
@@ -64,13 +66,15 @@ class ApprovalListView(AdminView):
         "mailbox that is paused, disabled or needs a login, or a recipient who may not be mailed (opted out, on the "
         "do-not-contact list, an invalid address, or refused by the owner of the thread's subject). `mailbox_id` of a "
         "row points into `counts.mailboxes`: address, owner and `hold` of every mailbox of the set the other filters "
-        "leave, whatever `mailbox` is (a mailbox filter can list all of them).",
+        "leave, whatever `mailbox` is (a mailbox filter can list all of them). A draft somebody escalated is left out "
+        "by default (`escalated`); `escalation` of a row is its open escalation.",
         parameters=[
             OpenApiParameter("channel", str),
             OpenApiParameter("template_key", str),
             OpenApiParameter("search", str),
             OpenApiParameter("min_age_hours", float),
             OpenApiParameter("mailbox", int),
+            OpenApiParameter("escalated", str, enum=["none", "only", "me", "all"], description=ESCALATED_HELP),
             OpenApiParameter("page", int),
             OpenApiParameter("page_size", int),
         ],
@@ -79,7 +83,13 @@ class ApprovalListView(AdminView):
     def get(self, request: Request) -> Response:
         query = parse(ApprovalQuery, request.query_params.dict())
         filters = approval_service.Filters(
-            query.channel, query.template_key, query.search, query.min_age_hours, query.mailbox
+            query.channel,
+            query.template_key,
+            query.search,
+            query.min_age_hours,
+            query.mailbox,
+            escalated=query.escalated,
+            user=request.user,
         )
         now = timezone.now()
         rows = approval_service.pending(filters, now)
@@ -116,7 +126,9 @@ class BulkApprovalView(AdminView):
     def post(self, request: Request) -> Response:
         body = parse(BulkApprovalRequest, request.data)
         try:
-            log = approval_service.bulk(user=request.user, action=body.action, ids=body.ids, reason=body.reason)
+            log = approval_service.bulk(
+                user=request.user, action=body.action, ids=body.ids, reason=body.reason, note=body.note
+            )
         except approval_service.BulkLimitError as error:
             raise ValidationError({"ids": [error.client_message]}) from None
         payload = BulkApprovalResponse(id=log.pk, action=log.action, done=log.done, failed=log.failed)

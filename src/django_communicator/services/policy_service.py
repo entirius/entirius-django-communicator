@@ -2,7 +2,8 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Send policy decisions: business day (channel country holidays), hour windows, daily cap, spread.
+"""Send policy decisions: open day (not closed, and with `business_days_only` a weekday outside the channel country
+holidays), hour windows, daily cap, spread, open-day arithmetic for follow-ups.
 
 Every `at` is an aware datetime; it is read in the channel timezone.
 """
@@ -28,7 +29,12 @@ class ChannelConfigError(ClientError):
 
 def load_policy(channel: Channel) -> SendPolicy | None:
     """The channel policy with its windows; raises `ChannelConfigError` for a bad stored country or timezone."""
-    policy = SendPolicy.objects.select_related("channel").prefetch_related("windows").filter(channel=channel).first()
+    policy = (
+        SendPolicy.objects.select_related("channel")
+        .prefetch_related("windows", "closed_periods")
+        .filter(channel=channel)
+        .first()
+    )
     if policy is None:
         return None
     try:
@@ -46,10 +52,37 @@ def _windows(policy: SendPolicy) -> list:
     return sorted(policy.windows.all(), key=lambda window: (window.start_time, window.order))
 
 
+def is_closed(policy: SendPolicy, day: date) -> bool:
+    """`day` falls in a closed period of the policy (both ends inclusive), whatever `business_days_only` says."""
+    return any(period.start_date <= day <= period.end_date for period in policy.closed_periods.all())
+
+
 def is_business_day(policy: SendPolicy, day: date) -> bool:
+    """An open day: never in a closed period; with `business_days_only` also Monday-Friday outside the holidays of
+    the channel country."""
+    if is_closed(policy, day):
+        return False
     if not policy.business_days_only:
         return True
     return day.weekday() < 5 and day not in holidays.country_holidays(policy.channel.country, years=day.year)
+
+
+def add_open_days(policy: SendPolicy, at: datetime, days: int) -> datetime:
+    """`at` moved `days` open days ahead at the same wall-clock time of the channel; 0 days = `at` itself.
+
+    From a Friday, 3 open days is the Wednesday after. A day that finds no open day within `SLOT_SEARCH_DAYS` moves
+    one calendar day.
+    """
+    local = _local(policy, at)
+    day = local.date()
+    for _ in range(days):
+        day = _next_open_day(policy, day)
+    return datetime.combine(day, local.time(), tzinfo=local.tzinfo)
+
+
+def _next_open_day(policy: SendPolicy, day: date) -> date:
+    candidates = (day + timedelta(days=offset) for offset in range(1, SLOT_SEARCH_DAYS + 1))
+    return next((candidate for candidate in candidates if is_business_day(policy, candidate)), day + timedelta(days=1))
 
 
 def is_open(policy: SendPolicy, at: datetime) -> bool:

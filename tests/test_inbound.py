@@ -444,13 +444,14 @@ def test_threads_list_filters_by_subject_ref(channel, admin_api):
     assert [row["recipient_email"] for row in rows] == ["b@example-shop-1.test"]
 
 
-def test_thread_timeline_in_at_most_4_queries(channel, admin_api, django_assert_max_num_queries):
+def test_thread_timeline_in_at_most_5_queries(channel, admin_api, django_assert_max_num_queries):
+    """4 before escalations existed; the escalation journal of the thread is the fifth."""
     message = make_sent(channel, "owner@example-shop-1.test")
     with mock.patch(NOTIFY):
         ingest(channel, eml("reply_plain.eml"))
     url = api_url(f"threads/{message.thread_id}/")
 
-    with django_assert_max_num_queries(4):
+    with django_assert_max_num_queries(5):
         response = admin_api.get(url)
 
     timeline = response.json()["timeline"]

@@ -38,6 +38,30 @@ class TemplateRefResponse(BaseModel):
     version_number: int = Field(description="Version number.", examples=[2])
 
 
+class EscalationResponse(BaseModel):
+    id: int = Field(description="Escalation id.", examples=[2])
+    escalated_by_id: int | None = Field(description="Who escalated; null when the account was deleted.", examples=[5])
+    escalated_by: str = Field(description="Display name of who escalated.", examples=["Jan Junior"])
+    escalated_to_id: int | None = Field(description="Who takes the draft.", examples=[7])
+    escalated_to: str = Field(description="Display name of who takes the draft.", examples=["Anna Mid"])
+    note: str = Field(description="Why the draft was escalated.", examples=["Is this tone right?"])
+    created_at: datetime = Field(description="When it was escalated.", examples=["2026-12-08T10:00:00Z"])
+
+    @classmethod
+    def of(cls, escalation) -> "EscalationResponse | None":
+        if escalation is None:
+            return None
+        return cls(
+            id=escalation.pk,
+            escalated_by_id=escalation.escalated_by_id,
+            escalated_by=_person_name(escalation.escalated_by),
+            escalated_to_id=escalation.escalated_to_id,
+            escalated_to=_person_name(escalation.escalated_to),
+            note=escalation.note,
+            created_at=escalation.created_at,
+        )
+
+
 class MessageResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -55,20 +79,40 @@ class MessageResponse(BaseModel):
     parent_id: int | None = Field(description="Previous version.", examples=[None])
     automated_rewrites: int = Field(description="Automated rewrites in the chain.", examples=[0])
     edited_by_human: bool = Field(description="Written by a reviewer.", examples=[False])
+    composed: bool = Field(
+        description="Written by hand (`compose`): only such a message may be forced out of the queue (send-now "
+        "`force`).",
+        examples=[False],
+    )
+    created_by_id: int | None = Field(
+        description="Author of a hand-written message or of an edited version; null for a drafted one.",
+        examples=[None],
+    )
     referral_request: bool = Field(
         description="The answer to a wrong-person reply asking who the right person is.", examples=[False]
     )
     requires_review: bool = Field(description="The caller asked for review.", examples=[True])
     reviewed_by_id: int | None = Field(description="Reviewer user id.", examples=[None])
     reviewed_at: datetime | None = Field(description="When reviewed.", examples=[None])
-    reject_reason: str = Field(description="Why rejected.", examples=[""])
-    review_notes: str = Field(description="Notes that produced this version.", examples=[""])
+    reject_reason: str = Field(
+        description="Why rejected: a code of `review/reject-reasons/` (older rows may hold free text).",
+        examples=["not_a_fit"],
+    )
+    review_notes: str = Field(
+        description="Notes that produced this version (rewrite); on a rejected draft the reviewer's note.",
+        examples=[""],
+    )
     legal_footer: str = Field(description="Footer carried verbatim.", examples=[""])
     footer_html: str = Field(
         description="HTML footer as sent, legal text included; empty until sent or when the channel has none.",
         examples=[""],
     )
     scheduled_at: datetime | None = Field(description="Send slot; empty = due at once.", examples=[None])
+    forced_at: datetime | None = Field(
+        description="Forced out of the queue (channel clock): sent past window, closed days and caps; null = not.",
+        examples=[None],
+    )
+    forced_by_id: int | None = Field(description="Who forced it; null when not forced.", examples=[None])
     sent_at: datetime | None = Field(
         description="Delivered (sent or would_send) on the channel clock.", examples=[None]
     )
@@ -85,6 +129,11 @@ class MessageResponse(BaseModel):
 class MessageDetailResponse(MessageResponse):
     thread: ThreadResponse = Field(description="Conversation the message belongs to.")
     template: TemplateRefResponse | None = Field(description="Template version used; null when none.")
+    escalation: EscalationResponse | None = Field(
+        description="The open escalation of a draft in review; null when nobody escalated it or once it was accepted "
+        "or rejected (the thread timeline keeps every escalation).",
+        examples=[None],
+    )
 
     @classmethod
     def of(cls, message) -> "MessageDetailResponse":
@@ -94,7 +143,8 @@ class MessageDetailResponse(MessageResponse):
             ref = {"template_id": version.template_id, "key": version.template.key, "kind": version.template.kind}
             template = TemplateRefResponse(version_id=version.pk, version_number=version.number, **ref)
         base = MessageResponse.model_validate(message).model_dump()
-        return cls(**base, thread=ThreadResponse.of(message.thread), template=template)
+        escalation = EscalationResponse.of(message.escalation)
+        return cls(**base, thread=ThreadResponse.of(message.thread), template=template, escalation=escalation)
 
 
 class MessageListResponse(BaseModel):
@@ -163,7 +213,63 @@ class DraftPreviewResponse(BaseModel):
     body_text: str = Field(description="Generated or rendered body.", examples=["Hello, ..."])
     rendered_prompt: str = Field(description="Prompt sent (ai_prompt), empty for static.", examples=[""])
     model: str = Field(description="Model used.", examples=["fake-chat"])
-    usage: dict[str, Any] = Field(description="Usage of the call.", examples=[{}])
+    usage: dict[str, Any] = Field(
+        description="Usage of the call as the toolbox reports it (input_tokens, output_tokens, cost); {} for static.",
+        examples=[{"input_tokens": 120, "output_tokens": 80, "cost": "0.000220"}],
+    )
+    cost: str | None = Field(
+        description="Cost of the call as the toolbox reports it (decimal string, toolbox currency); null for a static "
+        "template or when the toolbox reports none.",
+        examples=["0.000220"],
+    )
+
+
+class ResultCountsResponse(BaseModel):
+    sent: int = Field(description="Delivered messages (sent, would_send, hard bounced), by send day.", examples=[40])
+    replied: int = Field(description="Sent messages with at least one human reply.", examples=[6])
+    reply_rate: float | None = Field(
+        description="replied / sent in percent; null when nothing was sent.", examples=[15.0]
+    )
+    replies_total: int = Field(description="Human replies (reply, suspected_optout).", examples=[7])
+    replies: dict[str, int] = Field(
+        description="Human replies by class (`Reply.intent`); `unclassified` for a reply without a class.",
+        examples=[{"interested": 2, "not_now": 3, "unclassified": 2}],
+    )
+    rejected: int = Field(description="Drafts a reviewer rejected or skipped, by review day.", examples=[5])
+    reject_reasons: dict[str, int] = Field(
+        description='Rejected drafts by reason; the key "" is a rejection without a reason.',
+        examples=[{"Too long": 3, "": 2}],
+    )
+    bounces: int = Field(description="Sent messages that hard bounced.", examples=[1])
+    optouts: int = Field(description="Suspected opt-out replies.", examples=[1])
+
+    @classmethod
+    def of(cls, counts) -> "ResultCountsResponse":
+        return cls.model_validate({name: getattr(counts, name) for name in cls.model_fields})
+
+
+class VersionResultResponse(BaseModel):
+    template_id: int = Field(description="Template id.", examples=[1])
+    template_key: str = Field(description="Template key.", examples=["lead.cold.shop"])
+    language: str = Field(description="ISO 639-1 code of the template.", examples=["pl"])
+    audience: str = Field(description="Audience of the template variant; blank = every audience.", examples=[""])
+    version_id: int = Field(description="Template version id.", examples=[4])
+    version_number: int = Field(description="Version number.", examples=[2])
+    counts: ResultCountsResponse
+
+    @classmethod
+    def of(cls, result) -> "VersionResultResponse":
+        identity = {name: getattr(result, name) for name in cls.model_fields if name != "counts"}
+        return cls(**identity, counts=ResultCountsResponse.of(result.counts))
+
+
+class ResultsResponse(BaseModel):
+    date_from: date | None = Field(description="First day of the range, inclusive.", examples=["2026-12-01"])
+    date_to: date | None = Field(description="Last day of the range, inclusive.", examples=["2026-12-31"])
+    results: list[VersionResultResponse] = Field(
+        description="One row per template version with activity in the range, by key, language, audience, number."
+    )
+    total: ResultCountsResponse = Field(description="Every row added up; the reply rate recomputed.")
 
 
 class ModelListResponse(BaseModel):
@@ -239,6 +345,19 @@ class WindowResponse(BaseModel):
     end_time: time = Field(description="End (exclusive).", examples=["17:00:00"])
 
 
+class ClosedPeriodResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int = Field(description="Closed period id.", examples=[1])
+    start_date: date = Field(description="First closed day (inclusive).", examples=["2026-12-20"])
+    end_date: date = Field(description="Last closed day (inclusive).", examples=["2027-01-06"])
+    label: str = Field(description="What the break is.", examples=["Christmas break"])
+
+
+class ClosedPeriodListResponse(BaseModel):
+    results: list[ClosedPeriodResponse] = Field(description="Closed periods by start date.", examples=[[]])
+
+
 class PolicyResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -246,6 +365,11 @@ class PolicyResponse(BaseModel):
     daily_cap: int = Field(description="Deliveries per channel day.", examples=[10])
     spread: bool = Field(description="Cap spread over the window runs.", examples=[True])
     windows: list[WindowResponse] = Field(description="Hour windows.", examples=[[]])
+    closed_periods: list[ClosedPeriodResponse] = Field(
+        description="Closed days by start date (`policy/closed-periods/`); nothing is sent and no follow-up is created "
+        "on them, whatever `business_days_only` says.",
+        examples=[[]],
+    )
     timezone: str = Field(description="Channel timezone.", examples=["Europe/Warsaw"])
     country: str = Field(description="Holiday country.", examples=["PL"])
     sent_today: int = Field(description="Deliveries counted today on the channel clock.", examples=[0])
@@ -257,7 +381,9 @@ class SequenceStepResponse(BaseModel):
 
     id: int = Field(description="Step id.", examples=[1])
     number: int = Field(description="Step number.", examples=[1])
-    days_after_previous: int = Field(description="Days after the previous delivery.", examples=[3])
+    days_after_previous: int = Field(
+        description="Open days of the send policy after the previous delivery.", examples=[3]
+    )
     template_key: str = Field(description="Static template key.", examples=["followup"])
 
 
@@ -308,6 +434,67 @@ class ChannelConfigResponse(BaseModel):
     live_enabled: bool = Field(description="Live mode allowed.", examples=[False])
     timezone: str = Field(description="Timezone.", examples=["Europe/Warsaw"])
     country: str = Field(description="Holiday country.", examples=["PL"])
+    escalation_target_id: int | None = Field(
+        description="Default person reviewers escalate drafts to; null when none.", examples=[7]
+    )
+    escalation_target: str = Field(description="Display name of the default target; empty when none.", examples=[""])
+    draft_quota_percent: int = Field(
+        description="Automated first drafts a day in percent of the daily sending cap; 0 = none.", examples=[125]
+    )
+
+    @classmethod
+    def of(cls, channel) -> "ChannelConfigResponse":
+        target = channel.escalation_target if channel.escalation_target_id else None
+        fields = {name: getattr(channel, name) for name in cls.model_fields if name != "escalation_target"}
+        return cls(**fields, escalation_target=_person_name(target))
+
+
+class RejectReasonResponse(BaseModel):
+    code: str = Field(description="Sent as `reason`; stored in `reject_reason`.", examples=["not_a_fit"])
+    label: str = Field(description="English label (the CMS translates by code).", examples=["Not a fit"])
+    requires_note: bool = Field(description="The reason needs a `note` (other).", examples=[False])
+
+
+class RejectReasonListResponse(BaseModel):
+    results: list[RejectReasonResponse] = Field(description="In display order.", examples=[[]])
+
+
+class EscalationTargetResponse(BaseModel):
+    id: int = Field(description="User id, the `to_user_id` of an escalation.", examples=[7])
+    username: str = Field(description="Login.", examples=["anna"])
+    name: str = Field(description="Display name.", examples=["Anna Mid"])
+
+    @classmethod
+    def of(cls, user) -> "EscalationTargetResponse":
+        return cls(id=user.pk, username=user.get_username(), name=_person_name(user))
+
+
+class EscalationTargetListResponse(BaseModel):
+    results: list[EscalationTargetResponse] = Field(
+        description="People who may take an escalated draft, by name (at most 50).", examples=[[]]
+    )
+    default_id: int | None = Field(description="The channel's default escalation target.", examples=[7])
+
+
+class DraftQuotaResponse(BaseModel):
+    cap: int = Field(
+        description="Today's sending cap: the send policy's daily cap, lowered to the sum of today's mailbox caps "
+        "(warm-up included) when every new thread sends from a capped mailbox; 0 without a send policy.",
+        examples=[40],
+    )
+    open_day: bool = Field(
+        description="Today (channel-local) is an open sending day: not in a closed period and, with "
+        "business_days_only, not a weekend or a holiday of the channel country. false (also without a send policy) = "
+        "quota 0.",
+        examples=[True],
+    )
+    percent: int = Field(description="The channel's draft_quota_percent.", examples=[125])
+    quota: int = Field(
+        description="floor(cap × percent / 100) on an open day, else 0: automated first drafts allowed today.",
+        examples=[50],
+    )
+    used: int = Field(description="Automated first drafts created today (channel-local day).", examples=[12])
+    remaining: int = Field(description="max(quota − used, 0).", examples=[38])
 
 
 class SendDueResponse(BaseModel):
@@ -366,6 +553,15 @@ class ThreadWaitingResponse(BaseModel):
     status: str = Field(description="approved or scheduled.", examples=["scheduled"])
     scheduled_at: datetime | None = Field(description="Not before this moment.", examples=[None])
     next_slot: datetime | None = Field(description="Earliest send slot the policy allows.", examples=[None])
+    composed: bool = Field(
+        description="Written by hand (`compose`): only such a mail may be forced out of the queue.", examples=[True]
+    )
+    created_by_id: int | None = Field(
+        description="Author of a hand-written mail: forcing is offered to the author (or a holder of "
+        "communicator.settings:write); null for a drafted one.",
+        examples=[7],
+    )
+    forced_at: datetime | None = Field(description="Forced out of the queue; null when not.", examples=[None])
 
 
 class ThreadRowResponse(ThreadSummaryResponse):
@@ -433,12 +629,18 @@ class ConversationListResponse(BaseModel):
 
 
 class TimelineEntryResponse(BaseModel):
-    kind: str = Field(description="message or reply.", examples=["reply"])
-    message_id: int | None = Field(description="Message id; null for a reply.", examples=[None])
+    kind: str = Field(
+        description="message, reply, escalation (a reviewer escalated the draft `message_id`) or forced (a person "
+        "forced the hand-written message `message_id` out of the queue).",
+        examples=["reply"],
+    )
+    message_id: int | None = Field(
+        description="Message id (the escalated draft of an escalation); null for a reply.", examples=[None]
+    )
     reply_id: int | None = Field(description="Reply id of an inbound entry; null for a message.", examples=[5])
     composed: bool = Field(description="A message written by hand (`compose`); false for a reply.", examples=[False])
     at: datetime = Field(description="Sent, received or created.", examples=["2026-09-14T10:15:00Z"])
-    direction: str = Field(description="out or in.", examples=["in"])
+    direction: str = Field(description="out or in; empty for an escalation entry.", examples=["in"])
     status: str = Field(description="Message status; empty for a reply.", examples=[""])
     subject: str = Field(description="Subject.", examples=["Re: Your shop audit"])
     body_text: str = Field(description="Plain-text body, quoted history included.", examples=["Hello, ..."])
@@ -461,8 +663,22 @@ class TimelineEntryResponse(BaseModel):
         examples=[""],
     )
     reject_reason: str = Field(description="Why the draft was rejected; empty when none.", examples=[""])
+    escalated_by: str = Field(
+        description="Entry `escalation`: display name of who escalated the draft `message_id`; empty elsewhere.",
+        examples=[""],
+    )
+    escalated_to: str = Field(
+        description="Entry `escalation`: display name of who took the draft; empty elsewhere.", examples=[""]
+    )
+    escalation_note: str = Field(description="Entry `escalation`: why; empty elsewhere.", examples=[""])
+    forced_by: str = Field(
+        default="",
+        description="Entry `forced`: display name of who forced the hand-written message `message_id` out of the "
+        "queue (`at` = when); empty elsewhere.",
+        examples=[""],
+    )
 
-    @field_validator("rejected_by", mode="before")
+    @field_validator("rejected_by", "escalated_by", "escalated_to", "forced_by", mode="before")
     @classmethod
     def _reviewer_name(cls, value: Any) -> str:
         return value if isinstance(value, str) else _person_name(value)
@@ -473,7 +689,9 @@ class ThreadDetailResponse(ThreadSummaryResponse):
         description="What the thread is about, in the caller's words; empty when unknown.", examples=["Shop Ltd"]
     )
     sequence: SequenceStateResponse | None = Field(description="Follow-up sequence of the thread.", examples=[None])
-    timeline: list[TimelineEntryResponse] = Field(description="Messages and replies, oldest first.", examples=[[]])
+    timeline: list[TimelineEntryResponse] = Field(
+        description="Messages, replies, escalations and forced sends, oldest first.", examples=[[]]
+    )
 
 
 class ReplyResponse(BaseModel):
@@ -753,6 +971,9 @@ class ApprovalRowResponse(BaseModel):
     mailbox_id: int | None = Field(
         description="Mailbox the draft leaves from (see `counts.mailboxes`); null = the channel SMTP entry.",
         examples=[2],
+    )
+    escalation: EscalationResponse | None = Field(
+        description="The open escalation of the draft; null when nobody escalated it.", examples=[None]
     )
 
 
