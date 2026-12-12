@@ -49,7 +49,7 @@ dependencies = [
 [project.optional-dependencies]
 dev  = ["ruff", "pre-commit"]
 # Soft dependency: toolbox failures raise a notification only when django_notifications is installed.
-notifications = ["entirius-django-notifications>=0.1.0"]
+notifications = ["entirius-django-notifications>=0.3.0"]
 # Address verification (`COMMUNICATOR_VERIFY_ENABLED`): DNS lookups. Without it every check answers `dns_error`.
 verify = ["dnspython>=2.6"]
 test = [
@@ -59,7 +59,7 @@ test = [
     "respx",
     "psycopg[binary]>=3.1",
     "dj-database-url>=2.0",
-    "entirius-django-notifications>=0.1.0",
+    "entirius-django-notifications>=0.3.0",
     "fakeredis>=2.20",
 ]
 
